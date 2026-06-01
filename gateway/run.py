@@ -12703,7 +12703,7 @@ class GatewayRunner:
 
         Gated by ``display.tool_progress_command`` in config.yaml (default off).
         When enabled, cycles the tool progress mode through off → new → all →
-        verbose → off for the *current platform*.  The setting is saved to
+        verbose → trace → off for the *current platform*.  The setting is saved to
         ``display.platforms.<platform>.tool_progress`` so each channel can
         have its own verbosity level independently.
         """
@@ -12725,12 +12725,13 @@ class GatewayRunner:
             return t("gateway.verbose.not_enabled")
 
         # --- cycle mode (per-platform) ----------------------------------------
-        cycle = ["off", "new", "all", "verbose"]
+        cycle = ["off", "new", "all", "verbose", "trace"]
         descriptions = {
             "off": t("gateway.verbose.mode_off"),
             "new": t("gateway.verbose.mode_new"),
             "all": t("gateway.verbose.mode_all"),
             "verbose": t("gateway.verbose.mode_verbose"),
+            "trace": "🛠️ **TRACE** — Mattermost-style trace with reasoning snippets, tool arguments, durations, and result previews.",
         }
 
         # Read current effective mode for this platform via the resolver
@@ -16761,6 +16762,21 @@ class GatewayRunner:
         last_tool = [None]  # Mutable container for tracking in closure
         last_progress_msg = [None]  # Track last message for dedup
         repeat_count = [0]  # How many times the same message repeated
+        trace_formatter = None
+        trace_show_reasoning = False
+        if progress_mode == "trace":
+            try:
+                trace_show_reasoning = bool(
+                    resolve_display_setting(user_config, platform_key, "show_reasoning", False)
+                )
+            except Exception:
+                trace_show_reasoning = False
+            try:
+                from gateway.tool_trace import GatewayToolTraceFormatter
+                trace_formatter = GatewayToolTraceFormatter(platform=platform_key)
+            except Exception as _trace_err:
+                logger.debug("tool trace formatter unavailable: %s", _trace_err)
+                trace_formatter = None
 
         # Auto-cleanup of temporary progress bubbles (Telegram + any adapter
         # that implements ``delete_message``). When enabled via
@@ -16788,6 +16804,40 @@ class GatewayRunner:
             """Callback invoked by agent on tool lifecycle events."""
             if not progress_queue or not _run_still_current():
                 return
+
+            if progress_mode == "trace" and trace_formatter is not None:
+                try:
+                    if event_type == "reasoning.available" and preview:
+                        if not trace_show_reasoning:
+                            return
+                        trace_formatter.add_reasoning(preview)
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                    if event_type == "assistant.output" and preview:
+                        trace_formatter.add_assistant_output(preview)
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                    if event_type == "tool.started":
+                        trace_formatter.tool_started(
+                            call_id=kwargs.get("call_id"),
+                            tool_name=tool_name or "tool",
+                            args=args or {},
+                        )
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                    if event_type == "tool.completed":
+                        trace_formatter.tool_completed(
+                            call_id=kwargs.get("call_id"),
+                            tool_name=tool_name,
+                            duration=kwargs.get("duration"),
+                            is_error=kwargs.get("is_error", False),
+                            result=kwargs.get("result"),
+                        )
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                except Exception as _trace_err:
+                    logger.debug("tool trace progress formatting failed: %s", _trace_err)
+                    return
 
             # First-touch onboarding: the first time a tool takes longer than
             # _LONG_TOOL_THRESHOLD_S during a run that's streaming every tool
@@ -17092,6 +17142,9 @@ class GatewayRunner:
                         if progress_lines:
                             progress_lines[-1] = f"{base_msg} (×{count + 1})"
                         msg = progress_lines[-1] if progress_lines else base_msg
+                    elif isinstance(raw, tuple) and len(raw) >= 2 and raw[0] == "__replace__":
+                        msg = raw[1]
+                        progress_lines = [msg]
                     elif isinstance(raw, tuple) and len(raw) >= 1 and raw[0] == "__reset__":
                         # Content bubble just landed on the platform — close off
                         # the current tool-progress bubble so the next tool
@@ -17214,6 +17267,9 @@ class GatewayRunner:
                                 if progress_lines:
                                     progress_lines[-1] = f"{base_msg} (×{count + 1})"
                                     await _roll_progress_overflow_if_needed()
+                            elif isinstance(raw, tuple) and len(raw) >= 2 and raw[0] == "__replace__":
+                                progress_lines = [raw[1]]
+                                await _roll_progress_overflow_if_needed()
                             elif isinstance(raw, tuple) and len(raw) >= 1 and raw[0] == "__reset__":
                                 # Content-bubble marker during drain: close off
                                 # the current progress bubble and start a fresh
@@ -17477,6 +17533,9 @@ class GatewayRunner:
 
             def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
                 if not _run_still_current():
+                    return
+                if progress_mode == "trace" and progress_queue is not None and not already_streamed and str(text or "").strip():
+                    progress_callback("assistant.output", "_assistant", str(text), {})
                     return
                 if _stream_consumer is not None:
                     if already_streamed:
@@ -18785,6 +18844,15 @@ class GatewayRunner:
         finally:
             # Stop progress sender, interrupt monitor, and notification task
             if progress_task:
+                if progress_mode == "trace":
+                    # Tool lifecycle callbacks can arrive from the agent worker
+                    # right as the turn returns. Give those final completed
+                    # events one scheduler tick to enter the queue so the
+                    # cancellation drain can render the terminal trace state.
+                    try:
+                        await asyncio.sleep(0.05)
+                    except Exception:
+                        pass
                 progress_task.cancel()
             interrupt_monitor.cancel()
             _notify_task.cancel()
