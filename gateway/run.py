@@ -16084,6 +16084,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             except Exception as _ack_err:
                 logger.debug("voice ack schedule failed: %s", _ack_err)
 
+        trace_formatter = None
+        trace_show_reasoning = False
+        if progress_mode == "trace":
+            try:
+                trace_show_reasoning = bool(
+                    resolve_display_setting(user_config, platform_key, "show_reasoning", False)
+                )
+            except Exception:
+                trace_show_reasoning = False
+            try:
+                from gateway.tool_trace import GatewayToolTraceFormatter
+
+                trace_formatter = GatewayToolTraceFormatter(platform=platform_key)
+            except Exception as _trace_err:
+                logger.debug("tool trace formatter unavailable: %s", _trace_err)
+                trace_formatter = None
+
         # Auto-cleanup of temporary progress bubbles (Telegram + any adapter
         # that implements ``delete_message``). When enabled via
         # ``display.platforms.<platform>.cleanup_progress: true``, message IDs
@@ -16110,6 +16127,40 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             """Callback invoked by agent on tool lifecycle events."""
             if not progress_queue or not _run_still_current():
                 return
+
+            if progress_mode == "trace" and trace_formatter is not None:
+                try:
+                    if event_type == "reasoning.available" and preview:
+                        if not trace_show_reasoning:
+                            return
+                        trace_formatter.add_reasoning(preview)
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                    if event_type == "assistant.output" and preview:
+                        trace_formatter.add_assistant_output(preview)
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                    if event_type == "tool.started":
+                        trace_formatter.tool_started(
+                            call_id=kwargs.get("call_id"),
+                            tool_name=tool_name or "tool",
+                            args=args or {},
+                        )
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                    if event_type == "tool.completed":
+                        trace_formatter.tool_completed(
+                            call_id=kwargs.get("call_id"),
+                            tool_name=tool_name,
+                            duration=kwargs.get("duration"),
+                            is_error=kwargs.get("is_error", False),
+                            result=kwargs.get("result"),
+                        )
+                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        return
+                except Exception as _trace_err:
+                    logger.debug("tool trace progress formatting failed: %s", _trace_err)
+                    return
 
             # First-touch onboarding: the first time a tool takes longer than
             # _LONG_TOOL_THRESHOLD_S during a run that's streaming every tool

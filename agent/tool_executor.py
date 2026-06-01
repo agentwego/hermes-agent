@@ -508,7 +508,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             try:
                 display_args = _redact_tool_args_for_display(name, args) or args
                 preview = _build_tool_preview(name, display_args)
-                agent.tool_progress_callback("tool.started", name, preview, display_args)
+                agent.tool_progress_callback("tool.started", name, preview, display_args, call_id=tc.id)
             except Exception as cb_err:
                 logging.debug(f"Tool progress callback error: {cb_err}")
 
@@ -870,6 +870,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 try:
                     agent.tool_progress_callback(
                         "tool.completed", function_name, None, None,
+                        call_id=tc.id,
                         duration=tool_duration, is_error=is_error,
                         result=function_result,
                     )
@@ -1088,7 +1089,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             try:
                 display_args = _redact_tool_args_for_display(function_name, function_args) or function_args
                 preview = _build_tool_preview(function_name, display_args)
-                agent.tool_progress_callback("tool.started", function_name, preview, display_args)
+                agent.tool_progress_callback(
+                    "tool.started", function_name, preview, display_args,
+                    call_id=tool_call.id,
+                )
             except Exception as cb_err:
                 logging.debug(f"Tool progress callback error: {cb_err}")
 
@@ -1538,6 +1542,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             try:
                 agent.tool_progress_callback(
                     "tool.completed", function_name, None, None,
+                    call_id=tool_call.id,
                     duration=tool_duration, is_error=_is_error_result,
                     result=function_result,
                 )

@@ -733,6 +733,46 @@ class VerboseAgent:
         }
 
 
+class TraceProgressAgent:
+    """Agent that emits the event mix trace mode should coalesce."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        cb = self.tool_progress_callback
+        assert cb is not None
+        cb("reasoning.available", "_reasoning", "Need live state before patching.", {})
+        if self.interim_assistant_callback:
+            self.interim_assistant_callback("I'll inspect the deployment first.", already_streamed=False)
+        cb(
+            "tool.started",
+            "terminal",
+            "kubectl get pods -n devbox",
+            {"command": "kubectl get pods -n devbox", "timeout": 60},
+            call_id="call-1",
+        )
+        time.sleep(0.35)
+        cb(
+            "tool.completed",
+            "terminal",
+            None,
+            {},
+            call_id="call-1",
+            duration=1.234,
+            is_error=False,
+            result="pod/hermes-code-devbox 2/2 Running",
+        )
+        time.sleep(0.1)
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 async def _run_with_agent(
     monkeypatch,
     tmp_path,
@@ -1352,6 +1392,48 @@ async def test_keep_typing_stops_immediately_when_interrupt_event_is_set():
     ]
     assert len(normal_typing_calls) == 1
     assert len(stopped_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_trace_mode_coalesces_reasoning_output_tool_and_result(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        TraceProgressAgent,
+        session_id="sess-trace-progress",
+        config_data={
+            "display": {
+                "tool_progress": "trace",
+                "show_reasoning": True,
+                "interim_assistant_messages": True,
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "done"
+    trace_bubbles = [
+        call["content"]
+        for call in adapter.sent + adapter.edits
+        if "🛠️ **Tool trace**" in call["content"]
+    ]
+    assert trace_bubbles, "expected trace progress bubble to be sent or edited"
+    latest_trace = trace_bubbles[-1]
+    assert "💭 **Model thinking**" in latest_trace
+    assert "Need live state before patching." in latest_trace
+    assert "📝 **Model output**" in latest_trace
+    assert "I'll inspect the deployment first." in latest_trace
+    assert "1. 🖥️ `terminal` — ✅ 1.23s" in latest_trace
+    assert "```bash\nkubectl get pods -n devbox\n```" in latest_trace
+    assert '"timeout": 60' in latest_trace
+    assert "pod/hermes-code-devbox 2/2 Running" in latest_trace
+    assert not any(
+        call["content"] == "I'll inspect the deployment first."
+        for call in adapter.sent
+    ), "trace mode should fold interim output into the trace bubble, not duplicate it"
 
 
 @pytest.mark.asyncio
