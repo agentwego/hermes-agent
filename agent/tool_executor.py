@@ -359,7 +359,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         if agent.tool_progress_callback:
             try:
                 preview = _build_tool_preview(name, args)
-                agent.tool_progress_callback("tool.started", name, preview, args)
+                agent.tool_progress_callback("tool.started", name, preview, args, call_id=tc.id)
             except Exception as cb_err:
                 logging.debug(f"Tool progress callback error: {cb_err}")
 
@@ -608,6 +608,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 try:
                     agent.tool_progress_callback(
                         "tool.completed", function_name, None, None,
+                        call_id=tc.id,
                         duration=tool_duration, is_error=is_error,
                         result=function_result,
                     )
@@ -803,7 +804,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         if not _execution_blocked and agent.tool_progress_callback:
             try:
                 preview = _build_tool_preview(function_name, function_args)
-                agent.tool_progress_callback("tool.started", function_name, preview, function_args)
+                agent.tool_progress_callback(
+                    "tool.started", function_name, preview, function_args,
+                    call_id=tool_call.id,
+                )
             except Exception as cb_err:
                 logging.debug(f"Tool progress callback error: {cb_err}")
 
@@ -1158,6 +1162,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             try:
                 agent.tool_progress_callback(
                     "tool.completed", function_name, None, None,
+                    call_id=tool_call.id,
                     duration=tool_duration, is_error=_is_error_result,
                     result=function_result,
                 )
