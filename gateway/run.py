@@ -1539,6 +1539,8 @@ if _config_path.exists():
                 os.environ["HERMES_AGENT_TIMEOUT_WARNING"] = str(_agent_cfg["gateway_timeout_warning"])
             if "gateway_notify_interval" in _agent_cfg:
                 os.environ["HERMES_AGENT_NOTIFY_INTERVAL"] = str(_agent_cfg["gateway_notify_interval"])
+            if "gateway_notify_initial_delay" in _agent_cfg:
+                os.environ["HERMES_AGENT_NOTIFY_INITIAL_DELAY"] = str(_agent_cfg["gateway_notify_initial_delay"])
             if "restart_drain_timeout" in _agent_cfg:
                 os.environ["HERMES_RESTART_DRAIN_TIMEOUT"] = str(_agent_cfg["restart_drain_timeout"])
             if "gateway_auto_continue_freshness" in _agent_cfg:
@@ -18145,8 +18147,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Config: agent.gateway_notify_interval in config.yaml, or
         # HERMES_AGENT_NOTIFY_INTERVAL env var.  Default 180s (3 min).
         # 0 = disable notifications.
-        _NOTIFY_INTERVAL_RAW = _float_env("HERMES_AGENT_NOTIFY_INTERVAL", 180)
+        def _notify_float_setting(config_key: str, env_name: str, default: float) -> float:
+            raw_value = (
+                agent_cfg_local.get(config_key)
+                if isinstance(agent_cfg_local, dict) and config_key in agent_cfg_local
+                else os.getenv(env_name, default)
+            )
+            if raw_value is None:
+                raw_value = default
+            try:
+                return float(raw_value)
+            except (TypeError, ValueError):
+                return float(default)
+
+        _NOTIFY_INTERVAL_RAW = _notify_float_setting(
+            "gateway_notify_interval", "HERMES_AGENT_NOTIFY_INTERVAL", 180
+        )
         _NOTIFY_INTERVAL = _NOTIFY_INTERVAL_RAW if _NOTIFY_INTERVAL_RAW > 0 else None
+        _NOTIFY_INITIAL_DELAY_RAW = _notify_float_setting(
+            "gateway_notify_initial_delay",
+            "HERMES_AGENT_NOTIFY_INITIAL_DELAY",
+            _NOTIFY_INTERVAL_RAW,
+        )
+        _NOTIFY_INITIAL_DELAY = (
+            _NOTIFY_INITIAL_DELAY_RAW
+            if _NOTIFY_INITIAL_DELAY_RAW > 0
+            else _NOTIFY_INTERVAL
+        )
         if not bool(
             resolve_display_setting(
                 user_config,
@@ -18156,6 +18183,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
         ):
             _NOTIFY_INTERVAL = None
+            _NOTIFY_INITIAL_DELAY = None
         _notify_start = time.time()
 
         async def _notify_long_running():
@@ -18170,8 +18198,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # interval. Falls back to send-new when edit fails or isn't
             # supported by the adapter.
             _heartbeat_msg_id: Optional[str] = None
+            _next_sleep = _NOTIFY_INITIAL_DELAY or _NOTIFY_INTERVAL
             while True:
-                await asyncio.sleep(_NOTIFY_INTERVAL)
+                await asyncio.sleep(_next_sleep)
+                _next_sleep = _NOTIFY_INTERVAL
                 # Stop heartbeating once this run no longer owns the session
                 # slot or the executor has finished — otherwise a stale
                 # "running: delegate_task" bubble can outlive the run that

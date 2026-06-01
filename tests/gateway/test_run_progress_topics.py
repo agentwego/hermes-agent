@@ -245,6 +245,28 @@ class DelayedInterimAgent:
         }
 
 
+class SlowHeartbeatAgent:
+    def __init__(self, **kwargs):
+        self.tools = []
+
+    def get_activity_summary(self):
+        return {
+            "api_call_count": 1,
+            "max_iterations": 90,
+            "last_activity_desc": "waiting for model response",
+            "current_tool": None,
+            "seconds_since_activity": 0,
+        }
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        time.sleep(0.35)
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 def _make_runner(adapter):
     gateway_run = importlib.import_module("gateway.run")
     GatewayRunner = gateway_run.GatewayRunner
@@ -784,7 +806,7 @@ async def _run_with_agent(
     platform=Platform.TELEGRAM,
     chat_id="-1001",
     chat_type="group",
-    thread_id="17585",
+    thread_id: str | None = "17585",
     adapter_cls=ProgressCaptureAdapter,
 ):
     if config_data:
@@ -833,6 +855,63 @@ async def _run_with_agent(
         session_key=session_key,
     )
     return adapter, result
+
+
+@pytest.mark.asyncio
+async def test_mattermost_long_running_heartbeat_starts_quickly_before_recurring_interval(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        SlowHeartbeatAgent,
+        session_id="sess-mattermost-heartbeat",
+        config_data={
+            "agent": {
+                "gateway_notify_interval": 60,
+                "gateway_notify_initial_delay": 0.1,
+            },
+            "display": {
+                "tool_progress": "trace",
+                "long_running_notifications": True,
+                "busy_ack_detail": True,
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-1",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    heartbeat_sends = [call for call in adapter.sent if call["content"].startswith("⏳ Working")]
+    assert result["final_response"] == "done"
+    assert heartbeat_sends, "expected Mattermost to get an early visible working bubble"
+    assert all(call["chat_id"] == "mattermost-dm-1" for call in heartbeat_sends)
+    assert "iteration 1/90" in heartbeat_sends[-1]["content"]
+    assert "waiting for model response" in heartbeat_sends[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_mattermost_long_running_heartbeat_can_be_disabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "0.1")
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        SlowHeartbeatAgent,
+        session_id="sess-mattermost-heartbeat-disabled",
+        config_data={
+            "display": {
+                "tool_progress": "trace",
+                "long_running_notifications": False,
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-1",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    heartbeat_text = " ".join(call["content"] for call in adapter.sent + adapter.edits)
+    assert result["final_response"] == "done"
+    assert "⏳ Working" not in heartbeat_text
 
 
 @pytest.mark.asyncio
