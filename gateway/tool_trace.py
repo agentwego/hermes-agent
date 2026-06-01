@@ -56,6 +56,28 @@ def _json_block(value: Any, *, max_chars: int) -> str:
     return _truncate(_escape_fence(text), max_chars)
 
 
+def _result_block(value: Any, *, max_chars: int) -> tuple[str, str] | None:
+    """Return a fenced-code language and preview body for a tool result."""
+    if value is None:
+        return None
+    if isinstance(value, (dict, list)):
+        return "json", _json_block(value, max_chars=max_chars)
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    if text[:1] in {"{", "["}:
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+        else:
+            return "json", _json_block(parsed, max_chars=max_chars)
+
+    return "text", _truncate(_escape_fence(text), max_chars)
+
+
 def _command_block(tool_name: str, args: dict[str, Any] | None, *, max_chars: int) -> tuple[str, str] | None:
     args = args or {}
     if tool_name == "terminal" and args.get("command"):
@@ -78,6 +100,7 @@ class ToolTraceEntry:
     duration: float | None = None
     is_error: bool = False
     result_preview: str | None = None
+    result_language: str = "text"
 
 
 class GatewayToolTraceFormatter:
@@ -135,9 +158,9 @@ class GatewayToolTraceFormatter:
         entry.status = "failed" if is_error else "completed"
         entry.duration = float(duration or 0.0)
         entry.is_error = bool(is_error)
-        preview = str(result if result is not None else "").strip()
-        if preview:
-            entry.result_preview = _truncate(_escape_fence(preview), self.max_result_chars)
+        result_block = _result_block(result, max_chars=self.max_result_chars)
+        if result_block is not None:
+            entry.result_language, entry.result_preview = result_block
 
     def _resolve_entry(self, *, call_id: str | None, tool_name: str | None) -> ToolTraceEntry | None:
         if call_id and str(call_id) in self._by_id:
@@ -181,7 +204,7 @@ class GatewayToolTraceFormatter:
         if entry.args:
             lines.append(f"```json\n{_json_block(entry.args, max_chars=self.max_arg_chars)}\n```")
         if entry.result_preview:
-            lines.append(f"Result:\n```text\n{entry.result_preview}\n```")
+            lines.append(f"Result:\n```{entry.result_language}\n{entry.result_preview}\n```")
         return "\n".join(lines)
 
     @staticmethod

@@ -41,6 +41,28 @@ def test_formats_reasoning_and_model_output_as_mattermost_blocks():
     assert "I’ll check the deployment and runtime config first." in rendered
 
 
+def test_trace_formatter_pretty_prints_json_string_results():
+    trace = GatewayToolTraceFormatter(platform="mattermost", max_arg_chars=0)
+
+    trace.tool_started(
+        call_id="call-1",
+        tool_name="terminal",
+        args={"command": "date"},
+    )
+    trace.tool_completed(
+        call_id="call-1",
+        duration=0.12,
+        is_error=False,
+        result='{"output":"Mon Jun 01 12:00:00 UTC 2026\\n","exit_code":0}',
+    )
+
+    rendered = trace.render()
+
+    assert "Result:" in rendered
+    assert '```json\n{\n  "output": "Mon Jun 01 12:00:00 UTC 2026\\n",\n  "exit_code": 0\n}\n```' in rendered
+    assert '```text\n{"output"' not in rendered
+
+
 def test_duration_format_uses_ms_for_fast_tools_and_minutes_for_long_tools():
     assert format_tool_trace_duration(0.042) == "42ms"
     assert format_tool_trace_duration(9.876) == "9.88s"

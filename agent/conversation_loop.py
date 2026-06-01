@@ -103,6 +103,42 @@ def _image_error_max_dimension(error: Exception) -> Optional[int]:
     return None
 
 
+def _structured_reasoning_text(assistant_message: Any) -> str:
+    """Extract provider reasoning without falling back to visible content."""
+    for attr in ("reasoning", "reasoning_content"):
+        value = getattr(assistant_message, attr, None)
+        if isinstance(value, str) and value.strip():
+            return re.sub(
+                r"</?(?:REASONING_SCRATCHPAD|think|thinking|reasoning|thought)>",
+                "",
+                value,
+            ).strip()
+    return ""
+
+
+def _emit_reasoning_progress_from_message(agent: Any, assistant_message: Any) -> None:
+    """Report real reasoning to progress callbacks without mislabeling answers."""
+    callback = getattr(agent, "tool_progress_callback", None)
+    if callback is None:
+        return
+
+    reasoning_text = _structured_reasoning_text(assistant_message)
+    if not reasoning_text:
+        return
+
+    first_line = reasoning_text.split("\n", 1)[0][:80]
+    if first_line and getattr(agent, "_delegate_depth", 0) > 0:
+        try:
+            callback("_thinking", first_line)
+        except Exception:
+            pass
+    else:
+        try:
+            callback("reasoning.available", "_thinking", reasoning_text[:500], None)
+        except Exception:
+            pass
+
+
 def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str]:
     """Return a user-facing error when Ollama is loaded with too little context."""
     if not getattr(agent, "tools", None):
@@ -4146,27 +4182,10 @@ def run_conversation(
                 else:
                     agent._vprint(f"{agent.log_prefix}🤖 Assistant: {assistant_message.content[:100]}{'...' if len(assistant_message.content) > 100 else ''}")
 
-            # Notify progress callback of model's thinking (used by subagent
-            # delegation to relay the child's reasoning to the parent display).
-            if (assistant_message.content and agent.tool_progress_callback):
-                _think_text = assistant_message.content.strip()
-                # Strip reasoning XML tags that shouldn't leak to parent display
-                _think_text = re.sub(
-                    r'</?(?:REASONING_SCRATCHPAD|think|reasoning)>', '', _think_text
-                ).strip()
-                # For subagents: relay first line to parent display (existing behaviour).
-                # For all agents with a structured callback: emit reasoning.available event.
-                first_line = _think_text.split('\n')[0][:80] if _think_text else ""
-                if first_line and getattr(agent, '_delegate_depth', 0) > 0:
-                    try:
-                        agent.tool_progress_callback("_thinking", first_line)
-                    except Exception:
-                        pass
-                elif _think_text:
-                    try:
-                        agent.tool_progress_callback("reasoning.available", "_thinking", _think_text[:500], None)
-                    except Exception:
-                        pass
+            # Notify progress callback of model's structured reasoning. Visible
+            # assistant content is user-facing output, not thinking; reporting it
+            # as reasoning makes trace bubbles label final answers as "Model thinking".
+            _emit_reasoning_progress_from_message(agent, assistant_message)
             
             # Check for incomplete <REASONING_SCRATCHPAD> (opened but never closed)
             # This means the model ran out of output tokens mid-reasoning — retry up to 2 times
