@@ -18167,11 +18167,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _NOTIFY_INITIAL_DELAY_RAW = _notify_float_setting(
             "gateway_notify_initial_delay",
             "HERMES_AGENT_NOTIFY_INITIAL_DELAY",
-            _NOTIFY_INTERVAL_RAW,
+            0,
         )
         _NOTIFY_INITIAL_DELAY = (
             _NOTIFY_INITIAL_DELAY_RAW
-            if _NOTIFY_INITIAL_DELAY_RAW > 0
+            if _NOTIFY_INITIAL_DELAY_RAW >= 0
             else _NOTIFY_INTERVAL
         )
         if not bool(
@@ -18185,6 +18185,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _NOTIFY_INTERVAL = None
             _NOTIFY_INITIAL_DELAY = None
         _notify_start = time.time()
+        _notify_message_id_holder: list[Optional[str]] = [None]
+
+        def _working_bar(tick: int) -> str:
+            cells = 5
+            if tick <= 0:
+                filled = 0
+            else:
+                filled = ((tick - 1) % cells) + 1
+            return "▰" * filled + "▱" * (cells - filled)
+
+        def _working_text(*, elapsed_seconds: float, status_detail: str, tick: int) -> str:
+            elapsed_mins = int(elapsed_seconds // 60)
+            phase = "starting" if elapsed_seconds < 1 and not status_detail else f"{elapsed_mins} min"
+            return f"⏳ Working {_working_bar(tick)} — {phase}{status_detail}"
 
         async def _notify_long_running():
             if _NOTIFY_INTERVAL is None:
@@ -18198,7 +18212,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # interval. Falls back to send-new when edit fails or isn't
             # supported by the adapter.
             _heartbeat_msg_id: Optional[str] = None
-            _next_sleep = _NOTIFY_INITIAL_DELAY or _NOTIFY_INTERVAL
+            _next_sleep = (
+                _NOTIFY_INITIAL_DELAY
+                if _NOTIFY_INITIAL_DELAY is not None
+                else _NOTIFY_INTERVAL
+            )
+            _heartbeat_tick = 0
             while True:
                 await asyncio.sleep(_next_sleep)
                 _next_sleep = _NOTIFY_INTERVAL
@@ -18216,7 +18235,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     session_key, agent_holder[0], _exec_ref
                 ):
                     break
-                _elapsed_mins = int((time.time() - _notify_start) // 60)
+                _elapsed_seconds = time.time() - _notify_start
                 # Include agent activity context if available. Default
                 # heartbeat is terse: elapsed + current tool. Verbose
                 # iteration counter is gated on busy_ack_detail so users
@@ -18246,7 +18265,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             _status_detail = " — " + ", ".join(_parts)
                     except Exception:
                         pass
-                _heartbeat_text = f"⏳ Working — {_elapsed_mins} min{_status_detail}"
+                _heartbeat_text = _working_text(
+                    elapsed_seconds=_elapsed_seconds,
+                    status_detail=_status_detail,
+                    tick=_heartbeat_tick,
+                )
+                _heartbeat_tick += 1
                 try:
                     _notify_res = None
                     if _heartbeat_msg_id:
@@ -18269,6 +18293,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             _notify_res, "message_id", None
                         ):
                             _heartbeat_msg_id = str(_notify_res.message_id)
+                            _notify_message_id_holder[0] = _heartbeat_msg_id
                             if _cleanup_progress:
                                 _cleanup_msg_ids.append(_heartbeat_msg_id)
                 except Exception as _ne:
@@ -18910,6 +18935,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         logger.warning(
                             "Failed to edit streamed message for session %s: %s",
                             session_key or "?", _edit_err,
+                        )
+
+        if (
+            isinstance(response, dict)
+            and not response.get("failed")
+            and not response.get("already_sent")
+            and _notify_message_id_holder[0]
+        ):
+            _final_for_ack = response.get("final_response") or ""
+            if _final_for_ack and _final_for_ack != "(empty)":
+                _ack_adapter = self.adapters.get(source.platform)
+                if _ack_adapter is not None:
+                    try:
+                        _ack_res = await _ack_adapter.edit_message(
+                            source.chat_id,
+                            _notify_message_id_holder[0],
+                            _final_for_ack,
+                        )
+                        if getattr(_ack_res, "success", False):
+                            response["already_sent"] = True
+                            _cleanup_msg_ids[:] = [
+                                mid for mid in _cleanup_msg_ids
+                                if mid != _notify_message_id_holder[0]
+                            ]
+                    except Exception as _ack_edit_err:
+                        logger.debug(
+                            "Could not edit loading placeholder into final response: %s",
+                            _ack_edit_err,
                         )
 
         # Schedule deletion of tracked temporary progress bubbles after the

@@ -267,6 +267,21 @@ class SlowHeartbeatAgent:
         }
 
 
+class ImmediateAckAgent:
+    """Slow enough that the gateway should show an immediate loading placeholder."""
+
+    def __init__(self, **kwargs):
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        time.sleep(0.2)
+        return {
+            "final_response": "final answer",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 def _make_runner(adapter):
     gateway_run = importlib.import_module("gateway.run")
     GatewayRunner = gateway_run.GatewayRunner
@@ -859,6 +874,7 @@ async def _run_with_agent(
 
 @pytest.mark.asyncio
 async def test_mattermost_long_running_heartbeat_starts_quickly_before_recurring_interval(monkeypatch, tmp_path):
+    monkeypatch.delenv("HERMES_AGENT_NOTIFY_INITIAL_DELAY", raising=False)
     adapter, result = await _run_with_agent(
         monkeypatch,
         tmp_path,
@@ -867,7 +883,6 @@ async def test_mattermost_long_running_heartbeat_starts_quickly_before_recurring
         config_data={
             "agent": {
                 "gateway_notify_interval": 60,
-                "gateway_notify_initial_delay": 0.1,
             },
             "display": {
                 "tool_progress": "trace",
@@ -885,8 +900,38 @@ async def test_mattermost_long_running_heartbeat_starts_quickly_before_recurring
     assert result["final_response"] == "done"
     assert heartbeat_sends, "expected Mattermost to get an early visible working bubble"
     assert all(call["chat_id"] == "mattermost-dm-1" for call in heartbeat_sends)
-    assert "iteration 1/90" in heartbeat_sends[-1]["content"]
-    assert "waiting for model response" in heartbeat_sends[-1]["content"]
+    assert heartbeat_sends[-1]["content"] == "⏳ Working ▱▱▱▱▱ — starting"
+
+
+@pytest.mark.asyncio
+async def test_mattermost_immediate_loading_placeholder_is_edited_to_final(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        ImmediateAckAgent,
+        session_id="sess-mattermost-immediate-ack",
+        config_data={
+            "agent": {
+                "gateway_notify_interval": 60,
+                "gateway_notify_initial_delay": 0,
+            },
+            "display": {
+                "tool_progress": "off",
+                "long_running_notifications": True,
+            },
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-2",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "final answer"
+    assert result.get("already_sent") is True
+    assert [call["content"] for call in adapter.sent] == [
+        "⏳ Working ▱▱▱▱▱ — starting"
+    ]
+    assert any(call["content"] == "final answer" for call in adapter.edits)
 
 
 @pytest.mark.asyncio

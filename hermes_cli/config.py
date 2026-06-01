@@ -1049,11 +1049,12 @@ DEFAULT_CONFIG = {
         # bot is dead and /restart.
         "gateway_notify_interval": 180,
         # Optional first "still working" notification delay (seconds).
-        # Defaults to gateway_notify_interval, preserving legacy behavior.
+        # Defaults to 0 so gateway chats get an immediate visible loading
+        # acknowledgement before model/tool latency becomes visible.
         # Set this lower than gateway_notify_interval on chat platforms like
         # Mattermost to give an early visible acknowledgement, then continue
-        # with the quieter recurring interval.  0 = fall back to interval.
-        "gateway_notify_initial_delay": 180,
+        # with the quieter recurring interval.  0 = immediate loading bubble.
+        "gateway_notify_initial_delay": 0,
         # Freshness window for the gateway auto-continue note (seconds).
         # After a gateway crash/restart/SIGTERM mid-run, the next user
         # message gets a "[System note: your previous turn was
