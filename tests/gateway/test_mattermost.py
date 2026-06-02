@@ -472,8 +472,26 @@ class TestMattermostSend:
         self.adapter._session.post = MagicMock(return_value=mock_resp)
 
         result = await self.adapter.send("channel_1", "Hello!")
-
         assert result.success is False
+
+    @pytest.mark.asyncio
+    async def test_delete_message_calls_api_delete(self):
+        """delete_message() should DELETE /api/v4/posts/{id}."""
+        self.adapter._api_delete = AsyncMock(return_value=True)
+
+        result = await self.adapter.delete_message("channel_1", "post123")
+
+        assert result is True
+        self.adapter._api_delete.assert_awaited_once_with("posts/post123")
+
+    @pytest.mark.asyncio
+    async def test_delete_message_failure_returns_false(self):
+        self.adapter._api_delete = AsyncMock(return_value=False)
+
+        result = await self.adapter.delete_message("channel_1", "post123")
+
+        assert result is False
+
 
 
 # ---------------------------------------------------------------------------

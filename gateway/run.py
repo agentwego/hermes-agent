@@ -69,6 +69,28 @@ _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
 
+
+def _lookup_active_trace_url(*, task_id: Optional[str] = None, session_id: Optional[str] = None) -> str:
+    """Return a currently-visible observability trace URL, if any.
+
+    The gateway stays observability-provider agnostic: providers expose links
+    through the plugin hook rather than hard-coding Langfuse UI routes here.
+    """
+    try:
+        from hermes_cli.plugins import invoke_hook as _invoke_hook
+
+        for value in _invoke_hook(
+            "get_trace_url",
+            task_id=task_id or "",
+            session_id=session_id or "",
+        ):
+            value = str(value or "").strip()
+            if value:
+                return value
+    except Exception as exc:
+        logger.debug("trace-url hook lookup failed: %s", exc)
+    return ""
+
 _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"("  # transient/auxiliary status that should stay in logs, not gateway chats
     r"auxiliary\s+.+\s+failed"
@@ -2178,6 +2200,27 @@ def _check_unavailable_skill(command_name: str) -> str | None:
 def _platform_config_key(platform: "Platform") -> str:
     """Map a Platform enum to its config.yaml key (LOCAL→"cli", rest→enum value)."""
     return "cli" if platform == Platform.LOCAL else platform.value
+
+
+def _busy_ack_detail_enabled(user_config: dict, platform_key: str) -> bool:
+    """Whether visible busy/working bubbles should include debug detail.
+
+    Mattermost is usually read as a human-facing workspace channel, so keep
+    iteration counters and stream internals out unless the operator opts in
+    explicitly with display.platforms.mattermost.busy_ack_detail.
+    """
+    display_cfg = user_config.get("display") if isinstance(user_config, dict) else {}
+    if not isinstance(display_cfg, dict):
+        display_cfg = {}
+    platforms_cfg = display_cfg.get("platforms") or {}
+    platform_cfg = platforms_cfg.get(platform_key) if isinstance(platforms_cfg, dict) else None
+    from gateway.display_config import resolve_display_setting
+
+    if isinstance(platform_cfg, dict) and "busy_ack_detail" in platform_cfg:
+        return bool(resolve_display_setting(user_config, platform_key, "busy_ack_detail", False))
+    if platform_key == "mattermost":
+        return False
+    return bool(resolve_display_setting(user_config, platform_key, "busy_ack_detail", True))
 
 
 def _teams_pipeline_plugin_enabled() -> bool:
@@ -5127,15 +5170,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Build a status-rich acknowledgment. Mobile chat defaults keep this
         # terse; detailed iteration/tool state is still available in logs and
         # can be opted in per platform via display.platforms.<platform>.busy_ack_detail.
-        from gateway.display_config import resolve_display_setting
         status_parts = []
-        busy_ack_detail_enabled = bool(
-            resolve_display_setting(
-                _load_gateway_config(),
-                _platform_config_key(event.source.platform),
-                "busy_ack_detail",
-                True,
-            )
+        busy_ack_detail_enabled = _busy_ack_detail_enabled(
+            _load_gateway_config(),
+            _platform_config_key(event.source.platform),
         )
 
         if busy_ack_detail_enabled and running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
@@ -16097,8 +16135,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 trace_show_reasoning = False
             try:
                 from gateway.tool_trace import GatewayToolTraceFormatter
-
-                trace_formatter = GatewayToolTraceFormatter(platform=platform_key)
+                trace_detail_mode = resolve_display_setting(
+                    user_config, platform_key, "tool_trace_detail", "summary"
+                )
+                trace_formatter = GatewayToolTraceFormatter(
+                    platform=platform_key,
+                    detail_mode=str(trace_detail_mode or "summary"),
+                    include_reasoning=trace_show_reasoning,
+                )
             except Exception as _trace_err:
                 logger.debug("tool trace formatter unavailable: %s", _trace_err)
                 trace_formatter = None
@@ -16130,17 +16174,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if not progress_queue or not _run_still_current():
                 return
 
+            def _render_trace_progress() -> str:
+                if trace_formatter is not None and not _trace_url_holder[0]:
+                    _trace_url_holder[0] = _lookup_active_trace_url(
+                        task_id=session_id,
+                        session_id=session_id,
+                    )
+                if trace_formatter is not None and _trace_url_holder[0]:
+                    trace_formatter.set_trace_url(_trace_url_holder[0])
+                return trace_formatter.render() if trace_formatter is not None else ""
+
             if progress_mode == "trace" and trace_formatter is not None:
                 try:
                     if event_type == "reasoning.available" and preview:
                         if not trace_show_reasoning:
                             return
                         trace_formatter.add_reasoning(preview)
-                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        progress_queue.put(("__replace__", _render_trace_progress()))
                         return
                     if event_type == "assistant.output" and preview:
                         trace_formatter.add_assistant_output(preview)
-                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        progress_queue.put(("__replace__", _render_trace_progress()))
                         return
                     if event_type == "tool.started":
                         trace_formatter.tool_started(
@@ -16148,7 +16202,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             tool_name=tool_name or "tool",
                             args=args or {},
                         )
-                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        progress_queue.put(("__replace__", _render_trace_progress()))
                         return
                     if event_type == "tool.completed":
                         trace_formatter.tool_completed(
@@ -16158,7 +16212,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             is_error=kwargs.get("is_error", False),
                             result=kwargs.get("result"),
                         )
-                        progress_queue.put(("__replace__", trace_formatter.render()))
+                        progress_queue.put(("__replace__", _render_trace_progress()))
                         return
                 except Exception as _trace_err:
                     logger.debug("tool trace progress formatting failed: %s", _trace_err)
@@ -18171,7 +18225,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
         _NOTIFY_INITIAL_DELAY = (
             _NOTIFY_INITIAL_DELAY_RAW
-            if _NOTIFY_INITIAL_DELAY_RAW >= 0
+            if _NOTIFY_INITIAL_DELAY_RAW > 0
             else _NOTIFY_INTERVAL
         )
         if not bool(
@@ -18186,6 +18240,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _NOTIFY_INITIAL_DELAY = None
         _notify_start = time.time()
         _notify_message_id_holder: list[Optional[str]] = [None]
+        _trace_url_holder: list[str] = [""]
 
         def _working_bar(tick: int) -> str:
             cells = 5
@@ -18196,9 +18251,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return "▰" * filled + "▱" * (cells - filled)
 
         def _working_text(*, elapsed_seconds: float, status_detail: str, tick: int) -> str:
-            elapsed_mins = int(elapsed_seconds // 60)
-            phase = "starting" if elapsed_seconds < 1 and not status_detail else f"{elapsed_mins} min"
-            return f"⏳ Working {_working_bar(tick)} — {phase}{status_detail}"
+            # Keep the default chat placeholder visually quiet. Detailed
+            # iteration/tool state remains opt-in via busy_ack_detail, but we
+            # do not include elapsed-minute noise in the visible bubble.
+            text = f"⏳ Working {_working_bar(tick)}"
+            if status_detail:
+                text += status_detail
+            if not _trace_url_holder[0]:
+                _trace_url_holder[0] = _lookup_active_trace_url(
+                    task_id=session_id,
+                    session_id=session_id,
+                )
+            if _trace_url_holder[0]:
+                text += f"\n🔎 Trace: {_trace_url_holder[0]}"
+            return text
 
         async def _notify_long_running():
             if _NOTIFY_INTERVAL is None:
@@ -18242,14 +18308,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # who want it can opt in per platform.
                 _agent_ref = agent_holder[0]
                 _status_detail = ""
-                _want_iteration_detail = bool(
-                    resolve_display_setting(
-                        user_config,
-                        platform_key,
-                        "busy_ack_detail",
-                        True,
-                    )
-                )
+                _want_iteration_detail = _busy_ack_detail_enabled(user_config, platform_key)
                 if _agent_ref and hasattr(_agent_ref, "get_activity_summary"):
                     try:
                         _a = _agent_ref.get_activity_summary()
@@ -18258,9 +18317,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             _parts.append(
                                 f"iteration {_a['api_call_count']}/{_a['max_iterations']}"
                             )
-                        _action = _a.get("current_tool") or _a.get("last_activity_desc")
-                        if _action:
-                            _parts.append(str(_action))
+                            _action = _a.get("current_tool") or _a.get("last_activity_desc")
+                            if _action:
+                                _parts.append(str(_action))
                         if _parts:
                             _status_detail = " — " + ", ".join(_parts)
                     except Exception:

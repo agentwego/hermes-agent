@@ -29,11 +29,13 @@ class TestManifest:
         data = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text())
         assert data["name"] == "langfuse"
         assert data["version"]
-        # All six hooks the plugin implements.
+        # Request/tool observability hooks plus early/final trace-link hooks.
         assert set(data["hooks"]) == {
             "pre_api_request", "post_api_request",
             "pre_llm_call", "post_llm_call",
             "pre_tool_call", "post_tool_call",
+            "get_trace_url",
+            "transform_llm_output",
         }
         # Required env vars are the user-facing HERMES_ prefixed keys.
         assert "HERMES_LANGFUSE_PUBLIC_KEY" in data["requires_env"]
@@ -1021,3 +1023,107 @@ class TestUsageFromSanitizedResponse:
 
         assert seen["resp"] is resp
         assert captured["usage_details"] == {"input": 7, "output": 3}
+
+
+class TestTraceUrlFooter:
+    def _make_mod(self):
+        sys.modules.pop("plugins.observability.langfuse", None)
+        return importlib.import_module("plugins.observability.langfuse")
+
+    def test_start_root_trace_remembers_active_trace_url_and_flushes(self, monkeypatch):
+        mod = self._make_mod()
+        monkeypatch.setattr(mod, "propagate_attributes", None, raising=False)
+
+        class FakeSpan:
+            def set_trace_io(self, **kwargs):
+                self.trace_io = kwargs
+
+            def update(self, **kwargs):
+                self.update_kwargs = kwargs
+
+            def end(self):
+                self.ended = True
+
+        class FakeContext:
+            def __init__(self):
+                self.span = FakeSpan()
+
+            def __enter__(self):
+                return self.span
+
+        class FakeClient:
+            def __init__(self):
+                self.flush_count = 0
+
+            def create_trace_id(self, seed=None):
+                return "trace-active-1"
+
+            def get_trace_url(self, trace_id=None):
+                return f"https://langfuse.example/traces/{trace_id}"
+
+            def start_as_current_observation(self, **kwargs):
+                self.started_kwargs = kwargs
+                return FakeContext()
+
+            def flush(self):
+                self.flush_count += 1
+
+        client = FakeClient()
+        state = mod._start_root_trace(
+            "task-1",
+            task_id="task-1",
+            session_id="session-1",
+            platform="mattermost",
+            provider="test-provider",
+            model="test-model",
+            api_mode="responses",
+            messages=[{"role": "user", "content": "hello"}],
+            client=client,
+        )
+
+        with mod._STATE_LOCK:
+            mod._TRACE_STATE["task-1"] = state
+
+        assert state.trace_url == "https://langfuse.example/traces/trace-active-1"
+        assert mod.on_get_trace_url(task_id="task-1", session_id="session-1") == state.trace_url
+        assert client.flush_count == 1
+
+    def test_build_trace_url_prefers_sdk_helper(self, monkeypatch):
+        mod = self._make_mod()
+
+        class FakeClient:
+            def get_trace_url(self, trace_id=None):
+                return f"https://langfuse.example/traces/{trace_id}"
+
+        monkeypatch.setenv("HERMES_LANGFUSE_TRACE_URL_TEMPLATE", "{base_url}/fallback/{trace_id}")
+        assert mod._build_trace_url(FakeClient(), "trace-123") == "https://langfuse.example/traces/trace-123"
+
+    def test_build_trace_url_uses_template_fallback(self, monkeypatch):
+        mod = self._make_mod()
+
+        class FakeClient:
+            pass
+
+        monkeypatch.setenv("HERMES_LANGFUSE_BASE_URL", "https://langfuse.agentwego.com")
+        monkeypatch.setenv("HERMES_LANGFUSE_TRACE_URL_TEMPLATE", "{base_url}/trace/{trace_id}")
+        assert mod._build_trace_url(FakeClient(), "trace-456") == "https://langfuse.agentwego.com/trace/trace-456"
+
+    def test_transform_llm_output_appends_remembered_trace_url(self):
+        mod = self._make_mod()
+        mod._remember_finished_trace_url(
+            task_id="task-1",
+            session_id="session-1",
+            trace_url="https://langfuse.example/traces/trace-1",
+        )
+
+        transformed = mod.on_transform_llm_output(
+            response_text="done",
+            session_id="session-1",
+            task_id="task-1",
+        )
+
+        assert transformed == "done\n\n🔎 Trace: https://langfuse.example/traces/trace-1"
+
+    def test_transform_llm_output_is_inert_without_url(self):
+        mod = self._make_mod()
+        assert mod.on_transform_llm_output(response_text="done", session_id="missing") is None

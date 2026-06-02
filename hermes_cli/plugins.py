@@ -157,6 +157,10 @@ VALID_HOOKS: Set[str] = {
     "pre_api_request",
     "post_api_request",
     "api_request_error",
+    # Query-style hook: observers can expose a current trace URL for progress
+    # UIs. Return values are collected like other hooks; first truthy string is
+    # used by callers.
+    "get_trace_url",
     "on_session_start",
     "on_session_end",
     "on_session_finalize",

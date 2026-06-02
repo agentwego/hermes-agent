@@ -252,8 +252,8 @@ class SlowHeartbeatAgent:
     def get_activity_summary(self):
         return {
             "api_call_count": 1,
-            "max_iterations": 90,
-            "last_activity_desc": "waiting for model response",
+            "max_iterations": 180,
+            "last_activity_desc": "receiving stream response",
             "current_tool": None,
             "seconds_since_activity": 0,
         }
@@ -883,11 +883,11 @@ async def test_mattermost_long_running_heartbeat_starts_quickly_before_recurring
         config_data={
             "agent": {
                 "gateway_notify_interval": 60,
+                "gateway_notify_initial_delay": 0.05,
             },
             "display": {
                 "tool_progress": "trace",
                 "long_running_notifications": True,
-                "busy_ack_detail": True,
             }
         },
         platform=Platform.MATTERMOST,
@@ -900,16 +900,58 @@ async def test_mattermost_long_running_heartbeat_starts_quickly_before_recurring
     assert result["final_response"] == "done"
     assert heartbeat_sends, "expected Mattermost to get an early visible working bubble"
     assert all(call["chat_id"] == "mattermost-dm-1" for call in heartbeat_sends)
-    assert heartbeat_sends[-1]["content"] == "⏳ Working ▱▱▱▱▱ — starting"
+    assert heartbeat_sends[-1]["content"] == "⏳ Working ▱▱▱▱▱"
+    assert "iteration" not in heartbeat_sends[-1]["content"]
+    assert "receiving stream response" not in heartbeat_sends[-1]["content"]
 
 
 @pytest.mark.asyncio
-async def test_mattermost_immediate_loading_placeholder_is_edited_to_final(monkeypatch, tmp_path):
+async def test_mattermost_heartbeat_includes_early_langfuse_trace_link(monkeypatch, tmp_path):
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(
+        gateway_run,
+        "_lookup_active_trace_url",
+        lambda *, task_id=None, session_id=None: (
+            "https://langfuse.example/traces/sess-mattermost-early-trace"
+        ),
+        raising=False,
+    )
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        SlowHeartbeatAgent,
+        session_id="sess-mattermost-early-trace",
+        config_data={
+            "agent": {
+                "gateway_notify_interval": 60,
+                "gateway_notify_initial_delay": 0.05,
+            },
+            "display": {
+                "tool_progress": "trace",
+                "long_running_notifications": True,
+            },
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-trace",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "done"
+    heartbeat_text = "\n".join(
+        call["content"] for call in adapter.sent + adapter.edits
+        if call["content"].startswith("⏳ Working")
+    )
+    assert "🔎 Trace: https://langfuse.example/traces/sess-mattermost-early-trace" in heartbeat_text
+
+
+@pytest.mark.asyncio
+async def test_mattermost_zero_initial_delay_does_not_send_loading_placeholder(monkeypatch, tmp_path):
     adapter, result = await _run_with_agent(
         monkeypatch,
         tmp_path,
         ImmediateAckAgent,
-        session_id="sess-mattermost-immediate-ack",
+        session_id="sess-mattermost-no-immediate-ack",
         config_data={
             "agent": {
                 "gateway_notify_interval": 60,
@@ -927,11 +969,9 @@ async def test_mattermost_immediate_loading_placeholder_is_edited_to_final(monke
     )
 
     assert result["final_response"] == "final answer"
-    assert result.get("already_sent") is True
-    assert [call["content"] for call in adapter.sent] == [
-        "⏳ Working ▱▱▱▱▱ — starting"
-    ]
-    assert any(call["content"] == "final answer" for call in adapter.edits)
+    assert result.get("already_sent") is not True
+    assert adapter.sent == []
+    assert adapter.edits == []
 
 
 @pytest.mark.asyncio
@@ -1520,6 +1560,13 @@ async def test_keep_typing_stops_immediately_when_interrupt_event_is_set():
 
 @pytest.mark.asyncio
 async def test_trace_mode_coalesces_reasoning_output_tool_and_result(monkeypatch, tmp_path):
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(
+        gateway_run,
+        "_lookup_active_trace_url",
+        lambda *, task_id=None, session_id=None: "https://langfuse.example/traces/sess-trace-progress",
+        raising=False,
+    )
     adapter, result = await _run_with_agent(
         monkeypatch,
         tmp_path,
@@ -1528,6 +1575,7 @@ async def test_trace_mode_coalesces_reasoning_output_tool_and_result(monkeypatch
         config_data={
             "display": {
                 "tool_progress": "trace",
+                "tool_trace_detail": "summary",
                 "show_reasoning": True,
                 "interim_assistant_messages": True,
             }
@@ -1546,18 +1594,57 @@ async def test_trace_mode_coalesces_reasoning_output_tool_and_result(monkeypatch
     ]
     assert trace_bubbles, "expected trace progress bubble to be sent or edited"
     latest_trace = trace_bubbles[-1]
+    assert "🔎 Trace: https://langfuse.example/traces/sess-trace-progress" in latest_trace
     assert "💭 **Model thinking**" in latest_trace
     assert "Need live state before patching." in latest_trace
     assert "📝 **Model output**" in latest_trace
     assert "I'll inspect the deployment first." in latest_trace
     assert "1. 🖥️ `terminal` — ✅ 1.23s" in latest_trace
-    assert "```bash\nkubectl get pods -n devbox\n```" in latest_trace
-    assert '"timeout": 60' in latest_trace
+    assert "kubectl get pods -n devbox" in latest_trace
+    assert "```bash" not in latest_trace
+    assert "```json" not in latest_trace
+    assert '"timeout": 60' not in latest_trace
     assert "pod/hermes-code-devbox 2/2 Running" in latest_trace
     assert not any(
         call["content"] == "I'll inspect the deployment first."
         for call in adapter.sent
     ), "trace mode should fold interim output into the trace bubble, not duplicate it"
+
+
+@pytest.mark.asyncio
+async def test_trace_mode_hides_reasoning_when_platform_override_disables_it(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        TraceProgressAgent,
+        session_id="sess-trace-progress-no-reasoning",
+        config_data={
+            "display": {
+                "tool_progress": "trace",
+                "tool_trace_detail": "summary",
+                "show_reasoning": True,
+                "platforms": {
+                    "mattermost": {"show_reasoning": False},
+                },
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "done"
+    trace_bubbles = [
+        call["content"]
+        for call in adapter.sent + adapter.edits
+        if "🛠️ **Tool trace**" in call["content"]
+    ]
+    assert trace_bubbles, "expected trace progress bubble to be sent or edited"
+    latest_trace = trace_bubbles[-1]
+    assert "💭 **Model thinking**" not in latest_trace
+    assert "Need live state before patching." not in latest_trace
+    assert "1. 🖥️ `terminal` — ✅ 1.23s" in latest_trace
 
 
 @pytest.mark.asyncio

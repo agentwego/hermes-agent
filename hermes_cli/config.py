@@ -291,10 +291,14 @@ _EXTRA_ENV_KEYS = frozenset({
     "HERMES_LANGFUSE_RELEASE",
     "HERMES_LANGFUSE_SAMPLE_RATE",
     "HERMES_LANGFUSE_MAX_CHARS",
+    "HERMES_LANGFUSE_TRACE_URL_TEMPLATE",
+    "HERMES_LANGFUSE_APPEND_TRACE_URL",
     "HERMES_LANGFUSE_DEBUG",
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_BASE_URL",
+    "LANGFUSE_TRACE_URL_TEMPLATE",
+    "LANGFUSE_APPEND_TRACE_URL",
 })
 import yaml
 
@@ -1049,11 +1053,10 @@ DEFAULT_CONFIG = {
         # bot is dead and /restart.
         "gateway_notify_interval": 180,
         # Optional first "still working" notification delay (seconds).
-        # Defaults to 0 so gateway chats get an immediate visible loading
-        # acknowledgement before model/tool latency becomes visible.
-        # Set this lower than gateway_notify_interval on chat platforms like
-        # Mattermost to give an early visible acknowledgement, then continue
-        # with the quieter recurring interval.  0 = immediate loading bubble.
+        # Defaults to the recurring gateway_notify_interval; set this lower
+        # than gateway_notify_interval to send an earlier working bubble.
+        # 0 disables the special immediate placeholder and falls back to the
+        # recurring interval, so short requests return only their final answer.
         "gateway_notify_initial_delay": 0,
         # Freshness window for the gateway auto-continue note (seconds).
         # After a gateway crash/restart/SIGTERM mid-run, the next user
@@ -1773,6 +1776,7 @@ DEFAULT_CONFIG = {
         # defaults to "subtext"; override per-platform via
         # display.platforms.<platform>.reasoning_style.
         "reasoning_style": "code",
+        "tool_trace_detail": "summary",  # Gateway trace bubble detail: summary (default) or full fenced command/JSON blocks
         # Auto-delete system-notice replies (e.g. "✨ New session started!",
         # "♻ Restarting gateway…", "⚡ Stopped…") after N seconds on platforms
         # that support message deletion (currently Telegram; other platforms
@@ -3876,6 +3880,22 @@ OPTIONAL_ENV_VARS = {
     "HERMES_LANGFUSE_BASE_URL": {
         "description": "Langfuse server URL (default: https://cloud.langfuse.com)",
         "prompt": "Langfuse server URL (leave empty for cloud.langfuse.com)",
+        "url": None,
+        "password": False,
+        "category": "tool",
+        "advanced": True,
+    },
+    "HERMES_LANGFUSE_TRACE_URL_TEMPLATE": {
+        "description": "Optional Langfuse trace URL fallback template using {base_url} and {trace_id}",
+        "prompt": "Langfuse trace URL template (optional)",
+        "url": None,
+        "password": False,
+        "category": "tool",
+        "advanced": True,
+    },
+    "HERMES_LANGFUSE_APPEND_TRACE_URL": {
+        "description": "Append a compact Langfuse trace link to final answers when available (default: true)",
+        "prompt": "Append Langfuse trace URL to final answers? (true/false)",
         "url": None,
         "password": False,
         "category": "tool",

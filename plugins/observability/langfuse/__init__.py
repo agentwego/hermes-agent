@@ -18,6 +18,8 @@ Optional env vars:
   HERMES_LANGFUSE_RELEASE     - release/version tag
   HERMES_LANGFUSE_SAMPLE_RATE - sampling rate 0.0–1.0 (default: 1.0)
   HERMES_LANGFUSE_MAX_CHARS   - max chars per field (default: 12000)
+  HERMES_LANGFUSE_TRACE_URL_TEMPLATE - optional fallback URL template with {base_url} and {trace_id}
+  HERMES_LANGFUSE_APPEND_TRACE_URL - append trace URL to final LLM output (default: true)
   HERMES_LANGFUSE_DEBUG       - set to "true" for verbose logging
 """
 from __future__ import annotations
@@ -45,6 +47,9 @@ class TraceState:
     trace_id: str
     root_ctx: Any
     root_span: Any
+    task_id: str = ""
+    session_id: str = ""
+    trace_url: str = ""
     generations: Dict[str, Any] = field(default_factory=dict)
     tools: Dict[str, Any] = field(default_factory=dict)
     pending_tools_by_name: Dict[str, list] = field(default_factory=dict)
@@ -63,6 +68,7 @@ _TRACE_STATE: Dict[str, TraceState] = {}
 # is far above any realistic concurrent-live-turn working set; it exists only
 # to bound the leak from non-finalizing turns, not to limit concurrency.
 _MAX_TRACE_STATE = 256
+_FINISHED_TRACE_URLS: Dict[str, str] = {}
 _LANGFUSE_CLIENT = None
 _READ_FILE_LINE_RE = re.compile(r"^\s*(\d+)\|(.*)$")
 _READ_FILE_HEAD_LINES = 25
@@ -90,6 +96,14 @@ def _env_bool(*names: str) -> bool:
         if value:
             return value in {"1", "true", "yes", "on"}
     return False
+
+
+def _env_bool_default(default: bool, *names: str) -> bool:
+    for name in names:
+        value = _env(name).lower()
+        if value:
+            return value in {"1", "true", "yes", "on"}
+    return default
 
 
 def _debug_enabled() -> bool:
@@ -263,6 +277,88 @@ def _trace_key(
     if task_id:
         return task_id
     return _scope_prefix(task_id, session_id)
+
+
+def _trace_url_keys(task_id: str = "", session_id: str = "") -> list[str]:
+    keys: list[str] = []
+    if task_id:
+        keys.append(f"task:{task_id}")
+    if session_id:
+        keys.append(f"session:{session_id}")
+    return keys or [f"thread:{threading.get_ident()}"]
+
+
+def _build_trace_url(client: Any, trace_id: str) -> str:
+    """Return a user-facing Langfuse trace URL when available."""
+    if not trace_id:
+        return ""
+    helper = getattr(client, "get_trace_url", None)
+    if callable(helper):
+        for call in (
+            lambda: helper(trace_id=trace_id),
+            lambda: helper(trace_id),
+            lambda: helper(),
+        ):
+            try:
+                value = str(call() or "").strip()
+            except TypeError:
+                continue
+            except Exception as exc:  # pragma: no cover - fail-open
+                _debug(f"get_trace_url failed: {exc}")
+                break
+            if value:
+                return value
+
+    template = _env("HERMES_LANGFUSE_TRACE_URL_TEMPLATE") or _env("LANGFUSE_TRACE_URL_TEMPLATE")
+    if not template:
+        return ""
+    base_url = (_env("HERMES_LANGFUSE_BASE_URL") or _env("LANGFUSE_BASE_URL") or "https://cloud.langfuse.com").rstrip("/")
+    try:
+        return template.format(base_url=base_url, trace_id=trace_id)
+    except Exception as exc:  # pragma: no cover - fail-open
+        _debug(f"trace URL template failed: {exc}")
+        return ""
+
+
+def _remember_finished_trace_url(*, task_id: str = "", session_id: str = "", trace_url: str = "") -> None:
+    trace_url = str(trace_url or "").strip()
+    if not trace_url:
+        return
+    with _STATE_LOCK:
+        for key in _trace_url_keys(task_id, session_id):
+            _FINISHED_TRACE_URLS[key] = trace_url
+        # Bound memory in long-lived gateways.
+        while len(_FINISHED_TRACE_URLS) > 512:
+            _FINISHED_TRACE_URLS.pop(next(iter(_FINISHED_TRACE_URLS)))
+
+
+def _lookup_finished_trace_url(*, task_id: str = "", session_id: str = "") -> str:
+    with _STATE_LOCK:
+        for key in _trace_url_keys(task_id, session_id):
+            value = _FINISHED_TRACE_URLS.pop(key, "")
+            if value:
+                return value
+    return ""
+
+
+def _lookup_active_trace_url(*, task_id: str = "", session_id: str = "") -> str:
+    """Return a non-destructive URL for an in-flight trace."""
+    with _STATE_LOCK:
+        for candidate in _TRACE_STATE.values():
+            if task_id and candidate.task_id == task_id and candidate.trace_url:
+                return candidate.trace_url
+            if session_id and candidate.session_id == session_id and candidate.trace_url:
+                return candidate.trace_url
+        task_key = _trace_key(task_id, session_id)
+        state = _TRACE_STATE.get(task_key)
+        if state and state.trace_url:
+            return state.trace_url
+    return ""
+
+
+def on_get_trace_url(*, task_id: str = "", session_id: str = "", **_: Any) -> str:
+    """Plugin query hook used by gateway progress bubbles."""
+    return _lookup_active_trace_url(task_id=task_id, session_id=session_id)
 
 
 def _is_base64_data_uri(value: str) -> bool:
@@ -663,8 +759,25 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     except Exception:
         pass
 
+    trace_url = _build_trace_url(client, trace_id)
+    if trace_url:
+        try:
+            # Make the root observation visible in Langfuse promptly so gateway
+            # users can click the early heartbeat link while the turn is still
+            # running, not only after the final footer is appended.
+            client.flush()
+        except Exception as exc:  # pragma: no cover - fail-open
+            _debug(f"early trace flush failed: {exc}")
+
     _debug(f"started trace {trace_id} for {task_key}")
-    return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span)
+    return TraceState(
+        trace_id=trace_id,
+        root_ctx=root_ctx,
+        root_span=root_span,
+        task_id=task_id,
+        session_id=session_id,
+        trace_url=trace_url,
+    )
 
 
 def _start_child_observation(state: TraceState, *, client: Langfuse, name: str, as_type: str,
@@ -756,6 +869,13 @@ def _finish_trace(task_key: str, *, output: Any = None) -> None:
         if final_output is not None:
             state.root_span.set_trace_io(output=final_output)
             state.root_span.update(output=final_output)
+        state.trace_url = _build_trace_url(client, state.trace_id)
+        if state.trace_url:
+            _remember_finished_trace_url(
+                task_id=state.task_id,
+                session_id=state.session_id,
+                trace_url=state.trace_url,
+            )
         state.root_span.end()
     except Exception as exc:  # pragma: no cover - fail-open
         _debug(f"finish trace failed: {exc}")
@@ -1125,6 +1245,31 @@ def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = No
     )
 
 
+def on_transform_llm_output(
+    *,
+    response_text: str = "",
+    task_id: str = "",
+    session_id: str = "",
+    **_: Any,
+) -> Optional[str]:
+    """Append a compact Langfuse trace link to the final user-visible answer.
+
+    The full trace stays in Langfuse; gateway chat output gets only the URL.
+    Return ``None`` when no URL is available so Hermes leaves the response
+    unchanged.
+    """
+    if not _env_bool_default(True, "HERMES_LANGFUSE_APPEND_TRACE_URL", "LANGFUSE_APPEND_TRACE_URL"):
+        return None
+    trace_url = _lookup_finished_trace_url(task_id=task_id, session_id=session_id)
+    if not trace_url:
+        return None
+    text = str(response_text or "")
+    if trace_url in text:
+        return text
+    footer = f"🔎 Trace: {trace_url}"
+    return f"{text}\n\n{footer}" if text else footer
+
+
 def register(ctx) -> None:
     # Register for both hook name variants so the plugin works across
     # Hermes versions.  pre_api_request / post_api_request fire per API
@@ -1135,3 +1280,5 @@ def register(ctx) -> None:
     ctx.register_hook("post_llm_call", on_post_llm_call)
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("post_tool_call", on_post_tool_call)
+    ctx.register_hook("get_trace_url", on_get_trace_url)
+    ctx.register_hook("transform_llm_output", on_transform_llm_output)

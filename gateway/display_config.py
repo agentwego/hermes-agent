@@ -47,6 +47,11 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     "interim_assistant_messages": True,
     "long_running_notifications": True,
     "busy_ack_detail": True,
+    # Detail level for the editable Mattermost-style trace bubble. "minimal"
+    # shows only trace URL + tool status, "summary" adds compact command/result
+    # previews, and "full" preserves historical fenced command/args/result
+    # blocks for explicit debugging.
+    "tool_trace_detail": "summary",
     # When true, delete tool-progress / "⏳ Working — N min" / status bubbles
     # after the final response lands on platforms that support message
     # deletion (e.g. Telegram). Off by default — progress is still shown
@@ -126,7 +131,7 @@ _PLATFORM_DEFAULTS: dict[str, dict[str, Any]] = {
     # Slack: tool_progress off by default — Bolt posts cannot be edited like CLI;
     # "new"/"all" spam permanent lines in channels (hermes-agent#14663).
     "slack":           {**_TIER_MEDIUM, "tool_progress": "off"},
-    "mattermost":      _TIER_MEDIUM,
+    "mattermost":      {**_TIER_MEDIUM, "busy_ack_detail": False, "tool_trace_detail": "minimal"},
     "matrix":          _TIER_MEDIUM,
     "feishu":          _TIER_MEDIUM,
 
@@ -254,6 +259,13 @@ def _normalise(setting: str, value: Any) -> Any:
     if setting == "reasoning_style":
         val = str(value).lower()
         return val if val in ("code", "blockquote", "subtext") else "code"
+    if setting == "tool_trace_detail":
+        text = str(value).lower()
+        if text in {"full", "verbose", "debug", "detail", "detailed"}:
+            return "full"
+        if text in {"minimal", "status", "quiet", "compact"}:
+            return "minimal"
+        return "summary"
     if setting == "tool_preview_length":
         try:
             return int(value)
