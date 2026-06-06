@@ -221,6 +221,43 @@ class DelayedInterimAgent:
         }
 
 
+class SlowHeartbeatAgent:
+    def __init__(self, **kwargs):
+        self.tools = []
+
+    def get_activity_summary(self):
+        return {
+            "api_call_count": 1,
+            "max_iterations": 180,
+            "last_activity_desc": "receiving stream response",
+            "current_tool": None,
+            "seconds_since_activity": 0,
+        }
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        time.sleep(0.35)
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
+class ImmediateAckAgent:
+    """Slow enough that the gateway should show an immediate loading placeholder."""
+
+    def __init__(self, **kwargs):
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        time.sleep(0.2)
+        return {
+            "final_response": "final answer",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 def _make_runner(adapter):
     gateway_run = importlib.import_module("gateway.run")
     GatewayRunner = gateway_run.GatewayRunner
@@ -674,6 +711,46 @@ class VerboseAgent:
         }
 
 
+class TraceProgressAgent:
+    """Agent that emits the event mix trace mode should coalesce."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        cb = self.tool_progress_callback
+        assert cb is not None
+        cb("reasoning.available", "_reasoning", "Need live state before patching.", {})
+        if self.interim_assistant_callback:
+            self.interim_assistant_callback("I'll inspect the deployment first.", already_streamed=False)
+        cb(
+            "tool.started",
+            "terminal",
+            "kubectl get pods -n devbox",
+            {"command": "kubectl get pods -n devbox", "timeout": 60},
+            call_id="call-1",
+        )
+        time.sleep(0.35)
+        cb(
+            "tool.completed",
+            "terminal",
+            None,
+            {},
+            call_id="call-1",
+            duration=1.234,
+            is_error=False,
+            result="pod/hermes-code-devbox 2/2 Running",
+        )
+        time.sleep(0.1)
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 async def _run_with_agent(
     monkeypatch,
     tmp_path,
@@ -685,7 +762,7 @@ async def _run_with_agent(
     platform=Platform.TELEGRAM,
     chat_id="-1001",
     chat_type="group",
-    thread_id="17585",
+    thread_id: str | None = "17585",
     adapter_cls=ProgressCaptureAdapter,
 ):
     if config_data:
@@ -734,6 +811,133 @@ async def _run_with_agent(
         session_key=session_key,
     )
     return adapter, result
+
+
+@pytest.mark.asyncio
+async def test_mattermost_long_running_heartbeat_starts_quickly_before_recurring_interval(monkeypatch, tmp_path):
+    monkeypatch.delenv("HERMES_AGENT_NOTIFY_INITIAL_DELAY", raising=False)
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        SlowHeartbeatAgent,
+        session_id="sess-mattermost-heartbeat",
+        config_data={
+            "agent": {
+                "gateway_notify_interval": 60,
+                "gateway_notify_initial_delay": 0.05,
+            },
+            "display": {
+                "tool_progress": "trace",
+                "long_running_notifications": True,
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-1",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    heartbeat_sends = [call for call in adapter.sent if call["content"].startswith("⏳ Working")]
+    assert result["final_response"] == "done"
+    assert heartbeat_sends, "expected Mattermost to get an early visible working bubble"
+    assert all(call["chat_id"] == "mattermost-dm-1" for call in heartbeat_sends)
+    assert heartbeat_sends[-1]["content"] == "⏳ Working ▱▱▱▱▱"
+    assert "iteration" not in heartbeat_sends[-1]["content"]
+    assert "receiving stream response" not in heartbeat_sends[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_mattermost_heartbeat_includes_early_langfuse_trace_link(monkeypatch, tmp_path):
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(
+        gateway_run,
+        "_lookup_active_trace_url",
+        lambda *, task_id=None, session_id=None: (
+            "https://langfuse.example/traces/sess-mattermost-early-trace"
+        ),
+        raising=False,
+    )
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        SlowHeartbeatAgent,
+        session_id="sess-mattermost-early-trace",
+        config_data={
+            "agent": {
+                "gateway_notify_interval": 60,
+                "gateway_notify_initial_delay": 0.05,
+            },
+            "display": {
+                "tool_progress": "trace",
+                "long_running_notifications": True,
+            },
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-trace",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "done"
+    heartbeat_text = "\n".join(
+        call["content"] for call in adapter.sent + adapter.edits
+        if call["content"].startswith("⏳ Working")
+    )
+    assert "🔎 Trace: https://langfuse.example/traces/sess-mattermost-early-trace" in heartbeat_text
+
+
+@pytest.mark.asyncio
+async def test_mattermost_zero_initial_delay_does_not_send_loading_placeholder(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        ImmediateAckAgent,
+        session_id="sess-mattermost-no-immediate-ack",
+        config_data={
+            "agent": {
+                "gateway_notify_interval": 60,
+                "gateway_notify_initial_delay": 0,
+            },
+            "display": {
+                "tool_progress": "off",
+                "long_running_notifications": True,
+            },
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-2",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "final answer"
+    assert result.get("already_sent") is not True
+    assert adapter.sent == []
+    assert adapter.edits == []
+
+
+@pytest.mark.asyncio
+async def test_mattermost_long_running_heartbeat_can_be_disabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "0.1")
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        SlowHeartbeatAgent,
+        session_id="sess-mattermost-heartbeat-disabled",
+        config_data={
+            "display": {
+                "tool_progress": "trace",
+                "long_running_notifications": False,
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm-1",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    heartbeat_text = " ".join(call["content"] for call in adapter.sent + adapter.edits)
+    assert result["final_response"] == "done"
+    assert "⏳ Working" not in heartbeat_text
 
 
 @pytest.mark.asyncio
@@ -1222,6 +1426,95 @@ async def test_keep_typing_stops_immediately_when_interrupt_event_is_set():
     ]
     assert len(normal_typing_calls) == 1
     assert len(stopped_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_trace_mode_coalesces_reasoning_output_tool_and_result(monkeypatch, tmp_path):
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(
+        gateway_run,
+        "_lookup_active_trace_url",
+        lambda *, task_id=None, session_id=None: "https://langfuse.example/traces/sess-trace-progress",
+        raising=False,
+    )
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        TraceProgressAgent,
+        session_id="sess-trace-progress",
+        config_data={
+            "display": {
+                "tool_progress": "trace",
+                "tool_trace_detail": "summary",
+                "show_reasoning": True,
+                "interim_assistant_messages": True,
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "done"
+    trace_bubbles = [
+        call["content"]
+        for call in adapter.sent + adapter.edits
+        if "🛠️ **Tool trace**" in call["content"]
+    ]
+    assert trace_bubbles, "expected trace progress bubble to be sent or edited"
+    latest_trace = trace_bubbles[-1]
+    assert "🔎 Trace: https://langfuse.example/traces/sess-trace-progress" in latest_trace
+    assert "💭 **Model thinking**" in latest_trace
+    assert "Need live state before patching." in latest_trace
+    assert "📝 **Model output**" in latest_trace
+    assert "I'll inspect the deployment first." in latest_trace
+    assert "1. 🖥️ `terminal` — ✅ 1.23s" in latest_trace
+    assert "kubectl get pods -n devbox" in latest_trace
+    assert "```bash" not in latest_trace
+    assert "```json" not in latest_trace
+    assert '"timeout": 60' not in latest_trace
+    assert "pod/hermes-code-devbox 2/2 Running" in latest_trace
+    assert not any(
+        call["content"] == "I'll inspect the deployment first."
+        for call in adapter.sent
+    ), "trace mode should fold interim output into the trace bubble, not duplicate it"
+
+
+@pytest.mark.asyncio
+async def test_trace_mode_hides_reasoning_when_platform_override_disables_it(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        TraceProgressAgent,
+        session_id="sess-trace-progress-no-reasoning",
+        config_data={
+            "display": {
+                "tool_progress": "trace",
+                "tool_trace_detail": "summary",
+                "show_reasoning": True,
+                "platforms": {
+                    "mattermost": {"show_reasoning": False},
+                },
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "done"
+    trace_bubbles = [
+        call["content"]
+        for call in adapter.sent + adapter.edits
+        if "🛠️ **Tool trace**" in call["content"]
+    ]
+    assert trace_bubbles, "expected trace progress bubble to be sent or edited"
+    latest_trace = trace_bubbles[-1]
+    assert "💭 **Model thinking**" not in latest_trace
+    assert "Need live state before patching." not in latest_trace
+    assert "1. 🖥️ `terminal` — ✅ 1.23s" in latest_trace
 
 
 @pytest.mark.asyncio
