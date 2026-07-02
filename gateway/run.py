@@ -523,6 +523,12 @@ def _has_platform_display_override(user_config: dict, platform_key: str, setting
     return isinstance(platform_cfg, dict) and setting in platform_cfg
 
 
+def _has_global_display_override(user_config: dict, setting: str) -> bool:
+    """Return True when display.<setting> is explicitly configured."""
+    display = user_config.get("display") if isinstance(user_config, dict) else None
+    return isinstance(display, dict) and setting in display
+
+
 def _resolve_gateway_display_bool(
     user_config: dict,
     platform_key: str,
@@ -547,6 +553,7 @@ def _resolve_gateway_display_bool(
     if (
         current_platform in platform_only
         and not _has_platform_display_override(user_config, platform_key, setting)
+        and not _has_global_display_override(user_config, setting)
     ):
         return False
 
@@ -1777,6 +1784,88 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
 # session from bypassing the "already running" guard during the async gap
 # between the guard check and actual agent creation.
 _AGENT_PENDING_SENTINEL = object()
+
+
+_MATTERMOST_BARE_COMMAND_EXACT_ONLY: frozenset[str] = frozenset(
+    {
+        # Common natural-language words: allow ``help``/``stop`` as commands,
+        # but keep ``help me``/``stop doing that`` as ordinary prompts.
+        "help",
+        "commands",
+        "whoami",
+        "status",
+        "profile",
+        "start",
+        "new",
+        "reset",
+        "restart",
+        "stop",
+        "retry",
+        "undo",
+        "title",
+        "resume",
+        "branch",
+        "fork",
+        "queue",
+        "q",
+        "background",
+        "bg",
+        "btw",
+        "steer",
+        "goal",
+        "subgoal",
+        "voice",
+        "approve",
+        "deny",
+        "agents",
+        "tasks",
+        "topic",
+    }
+)
+
+
+_BARE_COMMAND_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def _coerce_mattermost_bare_command(event: MessageEvent) -> None:
+    """Rewrite safe Mattermost bare command aliases to slash commands.
+
+    Mattermost chat input does not always nudge users toward bot slash
+    commands, so ``help`` should behave like ``/help``.  The rewrite is kept
+    platform-local and conservative: only a first token that resolves to a
+    gateway command is considered, and common conversational words are accepted
+    only when typed as the entire message.
+    """
+    try:
+        if event.message_type not in {MessageType.TEXT, MessageType.COMMAND}:
+            return
+        source = event.source
+        if getattr(source, "platform", None) != Platform.MATTERMOST:
+            return
+        text = (event.text or "").strip()
+        if not text or text.startswith("/"):
+            return
+        parts = text.split(maxsplit=1)
+        token = parts[0].lower()
+        if not _BARE_COMMAND_TOKEN_RE.match(token):
+            return
+
+        from hermes_cli.commands import (
+            is_gateway_known_command as _is_gateway_known_command,
+            resolve_command as _resolve_command,
+        )
+
+        cmd_def = _resolve_command(token)
+        canonical = cmd_def.name if cmd_def else token
+        if not _is_gateway_known_command(canonical):
+            return
+        if len(parts) > 1 and token in _MATTERMOST_BARE_COMMAND_EXACT_ONLY:
+            return
+
+        event.text = f"/{text}"
+        event.message_type = MessageType.COMMAND
+    except Exception as exc:
+        logger.debug("Mattermost bare-command coercion skipped: %s", exc)
 
 
 def _resolve_runtime_agent_kwargs() -> dict:
@@ -8548,6 +8637,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # Record rate limit so subsequent messages are silently ignored
                     self.pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
+
+        _coerce_mattermost_bare_command(event)
+        source = event.source
         
         # Intercept messages that are responses to a pending /update prompt.
         # The update process (detached) wrote .update_prompt.json; the watcher
@@ -16126,6 +16218,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         trace_formatter = None
         trace_show_reasoning = False
+        trace_progress_active = [False]
         if progress_mode == "trace":
             try:
                 trace_show_reasoning = bool(
@@ -16169,20 +16262,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         long_tool_hint_fired = [False]
         _LONG_TOOL_THRESHOLD_S = 30.0
 
+        def _render_trace_progress(*, final: bool = False) -> str:
+            if trace_formatter is not None and not _trace_url_holder[0]:
+                _trace_url_holder[0] = _lookup_active_trace_url(
+                    task_id=session_id,
+                    session_id=session_id,
+                )
+            if trace_formatter is not None and _trace_url_holder[0]:
+                trace_formatter.set_trace_url(_trace_url_holder[0])
+            return trace_formatter.render(final=final) if trace_formatter is not None else ""
+
+        def _queue_trace_progress(*, final: bool = False) -> None:
+            if progress_queue is None:
+                return
+            progress_queue.put(("__replace__", _render_trace_progress(final=final)))
+            trace_progress_active[0] = True
+
+        def _mark_content_message_started() -> None:
+            # A content bubble landed below the current trace bubble. Do not
+            # replay the previous trace as a new final bubble after the agent
+            # returns; only later tool events should open a fresh trace bubble.
+            trace_progress_active[0] = False
+            if progress_queue is not None:
+                progress_queue.put(("__reset__",))
+
         def progress_callback(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
             """Callback invoked by agent on tool lifecycle events."""
             if not progress_queue or not _run_still_current():
                 return
-
-            def _render_trace_progress() -> str:
-                if trace_formatter is not None and not _trace_url_holder[0]:
-                    _trace_url_holder[0] = _lookup_active_trace_url(
-                        task_id=session_id,
-                        session_id=session_id,
-                    )
-                if trace_formatter is not None and _trace_url_holder[0]:
-                    trace_formatter.set_trace_url(_trace_url_holder[0])
-                return trace_formatter.render() if trace_formatter is not None else ""
 
             if progress_mode == "trace" and trace_formatter is not None:
                 try:
@@ -16190,11 +16297,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         if not trace_show_reasoning:
                             return
                         trace_formatter.add_reasoning(preview)
-                        progress_queue.put(("__replace__", _render_trace_progress()))
+                        _queue_trace_progress()
                         return
                     if event_type == "assistant.output" and preview:
                         trace_formatter.add_assistant_output(preview)
-                        progress_queue.put(("__replace__", _render_trace_progress()))
+                        _queue_trace_progress()
                         return
                     if event_type == "tool.started":
                         trace_formatter.tool_started(
@@ -16202,7 +16309,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             tool_name=tool_name or "tool",
                             args=args or {},
                         )
-                        progress_queue.put(("__replace__", _render_trace_progress()))
+                        _queue_trace_progress()
                         return
                     if event_type == "tool.completed":
                         trace_formatter.tool_completed(
@@ -16212,7 +16319,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             is_error=kwargs.get("is_error", False),
                             result=kwargs.get("result"),
                         )
-                        progress_queue.put(("__replace__", _render_trace_progress()))
+                        _queue_trace_progress()
                         return
                 except Exception as _trace_err:
                     logger.debug("tool trace progress formatting failed: %s", _trace_err)
@@ -16617,6 +16724,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         if progress_lines:
                             progress_lines[-1] = f"{base_msg} (×{count + 1})"
                         msg = progress_lines[-1] if progress_lines else base_msg
+                    elif isinstance(raw, tuple) and len(raw) >= 2 and raw[0] == "__replace__":
+                        msg = str(raw[1] or "")
+                        progress_lines = [msg] if msg else []
+                        last_progress_msg[0] = None
+                        repeat_count[0] = 0
+                        _last_edit_ts = 0.0
                     elif isinstance(raw, tuple) and len(raw) >= 1 and raw[0] == "__reset__":
                         # Content bubble just landed on the platform — close off
                         # the current tool-progress bubble so the next tool
@@ -16701,6 +16814,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         if can_edit:
                             # First tool: send all accumulated text as new message
                             full_text = "\n".join(progress_lines)
+                            _sent_progress_text = full_text
                             result = await adapter.send(
                                 chat_id=source.chat_id,
                                 content=full_text,
@@ -16709,6 +16823,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             )
                         else:
                             # Editing unsupported: send just this line
+                            _sent_progress_text = msg
                             result = await adapter.send(
                                 chat_id=source.chat_id,
                                 content=msg,
@@ -16717,6 +16832,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             )
                         if result.success and result.message_id:
                             progress_msg_id = result.message_id
+                            if (
+                                progress_mode == "trace"
+                                and isinstance(_sent_progress_text, str)
+                                and ("— ✅" in _sent_progress_text or "— ❌" in _sent_progress_text)
+                            ):
+                                try:
+                                    await _edit_progress_message(progress_msg_id, _sent_progress_text)
+                                except Exception:
+                                    pass
                             if _cleanup_progress:
                                 _cleanup_msg_ids.append(str(result.message_id))
 
@@ -16739,6 +16863,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 if progress_lines:
                                     progress_lines[-1] = f"{base_msg} (×{count + 1})"
                                     await _roll_progress_overflow_if_needed()
+                            elif isinstance(raw, tuple) and len(raw) >= 2 and raw[0] == "__replace__":
+                                msg = str(raw[1] or "")
+                                progress_lines = [msg] if msg else []
+                                last_progress_msg[0] = None
+                                repeat_count[0] = 0
+                                _last_edit_ts = 0.0
+                                await _roll_progress_overflow_if_needed()
                             elif isinstance(raw, tuple) and len(raw) >= 1 and raw[0] == "__reset__":
                                 # Content-bubble marker during drain: close off
                                 # the current progress bubble and start a fresh
@@ -16759,13 +16890,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 await _roll_progress_overflow_if_needed()
                         except Exception:
                             break
-                    # Final edit with all remaining tools (only if editing works)
-                    if can_edit and progress_lines and progress_msg_id:
+                    # Final edit/send with all remaining tools.
+                    if progress_mode == "trace" and trace_formatter is not None:
+                        try:
+                            _final_trace_text = _render_trace_progress(final=True)
+                            progress_lines = [_final_trace_text] if _final_trace_text else []
+                        except Exception:
+                            pass
+                    if progress_lines:
                         await _roll_progress_overflow_if_needed()
-                    if can_edit and progress_lines and progress_msg_id:
+                    if can_edit and progress_lines:
                         full_text = _progress_text(progress_lines)
                         try:
-                            await _edit_progress_message(progress_msg_id, full_text)
+                            if progress_msg_id:
+                                await _edit_progress_message(progress_msg_id, full_text)
+                            else:
+                                _sent = await _send_progress_text(full_text)
+                                if (
+                                    progress_mode == "trace"
+                                    and getattr(_sent, "success", False)
+                                    and getattr(_sent, "message_id", None)
+                                    and ("— ✅" in full_text or "— ❌" in full_text)
+                                ):
+                                    try:
+                                        await _edit_progress_message(str(_sent.message_id), full_text)
+                                    except Exception:
+                                        pass
                         except Exception:
                             pass
                     return
@@ -17009,7 +17159,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             config=_consumer_cfg,
                             metadata=_status_thread_metadata,
                             on_new_message=(
-                                (lambda: progress_queue.put(("__reset__",)))
+                                _mark_content_message_started
                                 if progress_queue is not None
                                 else None
                             ),
@@ -17027,6 +17177,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
                 if not _run_still_current():
+                    return
+                if (
+                    progress_mode == "trace"
+                    and trace_formatter is not None
+                    and not already_streamed
+                    and str(text or "").strip()
+                ):
+                    try:
+                        trace_formatter.add_assistant_output(text)
+                        _queue_trace_progress()
+                    except Exception as _trace_interim_err:
+                        logger.debug("tool trace interim assistant formatting failed: %s", _trace_interim_err)
                     return
                 if _stream_consumer is not None:
                     if already_streamed:
@@ -17981,6 +18143,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if has_voice_directive:
                         unique_tags.insert(0, "[[audio_as_voice]]")
                     final_response = final_response + "\n" + "\n".join(unique_tags)
+
+            if (
+                progress_mode == "trace"
+                and trace_formatter is not None
+                and progress_queue is not None
+                and trace_progress_active[0]
+                and getattr(trace_formatter, "entries", None)
+            ):
+                try:
+                    _queue_trace_progress(final=True)
+                except Exception as _trace_final_err:
+                    logger.debug("tool trace final summary formatting failed: %s", _trace_final_err)
             
             # Auto-generate session title after first exchange (non-blocking)
             if final_response and self._session_db:
@@ -18870,6 +19044,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         finally:
             # Stop progress sender, interrupt monitor, and notification task
             if progress_task:
+                if progress_mode == "trace":
+                    # Tool lifecycle callbacks can arrive from the agent worker
+                    # right as the turn returns. Give those final completed
+                    # events one scheduler tick to enter the queue so the
+                    # progress task can render the terminal trace state. Do
+                    # not stop as soon as the queue looks empty: the sender may
+                    # have already dequeued the final trace replacement and be
+                    # between dequeue and edit.
+                    try:
+                        for _ in range(12):
+                            await asyncio.sleep(0.05)
+                    except Exception:
+                        pass
                 progress_task.cancel()
             interrupt_monitor.cancel()
             _notify_task.cancel()

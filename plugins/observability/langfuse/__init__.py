@@ -50,6 +50,10 @@ class TraceState:
     task_id: str = ""
     session_id: str = ""
     trace_url: str = ""
+    parent_task_key: str = ""
+    is_subagent: bool = False
+    subagent_id: str = ""
+    subagent_goal: str = ""
     generations: Dict[str, Any] = field(default_factory=dict)
     tools: Dict[str, Any] = field(default_factory=dict)
     pending_tools_by_name: Dict[str, list] = field(default_factory=dict)
@@ -388,6 +392,97 @@ def _truncate_text(value: str, max_chars: int) -> Any:
     if len(value) <= max_chars:
         return value
     return value[:max_chars] + f"... [truncated {len(value) - max_chars} chars]"
+
+
+def _subagent_metadata(
+    *,
+    parent_task_id: str = "",
+    parent_session_id: str = "",
+    subagent_id: str = "",
+    subagent_goal: str = "",
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    if parent_task_id:
+        metadata["parent_task_id"] = parent_task_id
+    if parent_session_id:
+        metadata["parent_session_id"] = parent_session_id
+    if subagent_id:
+        metadata["subagent_id"] = subagent_id
+    if subagent_goal:
+        metadata["subagent_goal"] = subagent_goal
+    if metadata:
+        metadata["is_subagent"] = True
+    return metadata
+
+
+def _resolve_state_for_hook(
+    *,
+    task_id: str = "",
+    session_id: str = "",
+    turn_id: str = "",
+    api_request_id: str = "",
+    parent_task_id: str = "",
+    parent_session_id: str = "",
+    subagent_id: str = "",
+    subagent_goal: str = "",
+    platform: str = "",
+    provider: str = "",
+    model: str = "",
+    api_mode: str = "",
+    messages: Any = None,
+    client: Any = None,
+    create: bool = False,
+) -> tuple[str, Optional[TraceState]]:
+    task_key = _trace_key(
+        task_id,
+        session_id,
+        turn_id=turn_id,
+        api_request_id=api_request_id,
+    )
+    parent_key = _trace_key(parent_task_id, parent_session_id) if (parent_task_id or parent_session_id) else ""
+
+    with _STATE_LOCK:
+        state = _TRACE_STATE.get(task_key)
+        if state is not None:
+            return task_key, state
+
+        parent_state = _TRACE_STATE.get(parent_key) if parent_key else None
+        if parent_state is not None:
+            state = TraceState(
+                trace_id=parent_state.trace_id,
+                root_ctx=parent_state.root_ctx,
+                root_span=parent_state.root_span,
+                task_id=task_id,
+                session_id=session_id,
+                trace_url=parent_state.trace_url,
+                parent_task_key=parent_key,
+                is_subagent=True,
+                subagent_id=subagent_id,
+                subagent_goal=subagent_goal,
+            )
+            _evict_stale_locked()
+            _TRACE_STATE[task_key] = state
+            return task_key, state
+
+        if not create or client is None:
+            return task_key, None
+
+        state = _start_root_trace(
+            task_key,
+            task_id=task_id,
+            session_id=session_id,
+            platform=platform,
+            provider=provider,
+            model=model,
+            api_mode=api_mode,
+            messages=messages,
+            client=client,
+            turn_id=turn_id,
+            api_request_id=api_request_id,
+        )
+        _evict_stale_locked()
+        _TRACE_STATE[task_key] = state
+        return task_key, state
 
 
 def _maybe_parse_json_string(value: str) -> Any:
@@ -965,6 +1060,10 @@ def on_pre_llm_request(
     user_message: Any = None,
     turn_id: str = "",
     api_request_id: str = "",
+    parent_task_id: str = "",
+    parent_session_id: str = "",
+    subagent_id: str = "",
+    subagent_goal: str = "",
     **_: Any,
 ) -> None:
     client = _get_langfuse()
@@ -978,32 +1077,28 @@ def on_pre_llm_request(
         user_message=user_message,
     )
 
-    task_key = _trace_key(
-        task_id,
-        session_id,
+    task_key, state = _resolve_state_for_hook(
+        task_id=task_id,
+        session_id=session_id,
         turn_id=turn_id,
         api_request_id=api_request_id,
+        parent_task_id=parent_task_id,
+        parent_session_id=parent_session_id,
+        subagent_id=subagent_id,
+        subagent_goal=subagent_goal,
+        platform=platform,
+        provider=provider,
+        model=model,
+        api_mode=api_mode,
+        messages=input_messages,
+        client=client,
+        create=True,
     )
     req_key = _request_key(api_call_count)
 
     with _STATE_LOCK:
-        state = _TRACE_STATE.get(task_key)
         if state is None:
-            state = _start_root_trace(
-                task_key,
-                task_id=task_id,
-                session_id=session_id,
-                platform=platform,
-                provider=provider,
-                model=model,
-                api_mode=api_mode,
-                messages=input_messages,
-                client=client,
-                turn_id=turn_id,
-                api_request_id=api_request_id,
-            )
-            _evict_stale_locked()
-            _TRACE_STATE[task_key] = state
+            return
         state.last_updated_at = time.time()
         previous = state.generations.pop(req_key, None)
         if previous is not None:
@@ -1011,7 +1106,10 @@ def on_pre_llm_request(
         state.generations[req_key] = _start_child_observation(
             state,
             client=client,
-            name=f"LLM call {api_call_count}",
+            name=(
+                f"Subagent {subagent_id} · LLM call {api_call_count}"
+                if subagent_id else f"LLM call {api_call_count}"
+            ),
             as_type="generation",
             input_value=_serialize_messages(input_messages),
             metadata={
@@ -1019,6 +1117,12 @@ def on_pre_llm_request(
                 "platform": platform,
                 "api_mode": api_mode,
                 "base_url": base_url,
+                **_subagent_metadata(
+                    parent_task_id=parent_task_id,
+                    parent_session_id=parent_session_id,
+                    subagent_id=subagent_id,
+                    subagent_goal=subagent_goal,
+                ),
             },
             model=model,
             model_parameters={"api_mode": api_mode, "provider": provider},
@@ -1032,21 +1136,26 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
                      usage: Any = None, assistant_content_chars: int = 0,
                      assistant_tool_call_count: int = 0, assistant_response: Any = None,
                      turn_id: str = "", api_request_id: str = "",
+                     parent_task_id: str = "", parent_session_id: str = "",
+                     subagent_id: str = "", subagent_goal: str = "",
                      **_: Any) -> None:
     client = _get_langfuse()
     if client is None:
         return
 
-    task_key = _trace_key(
-        task_id,
-        session_id,
+    task_key, state = _resolve_state_for_hook(
+        task_id=task_id,
+        session_id=session_id,
         turn_id=turn_id,
         api_request_id=api_request_id,
+        parent_task_id=parent_task_id,
+        parent_session_id=parent_session_id,
+        subagent_id=subagent_id,
+        subagent_goal=subagent_goal,
     )
     req_key = _request_key(api_call_count)
 
     with _STATE_LOCK:
-        state = _TRACE_STATE.get(task_key)
         generation = state.generations.pop(req_key, None) if state else None
     if state is None or generation is None:
         return
@@ -1155,26 +1264,34 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
 
     has_tools = _assistant_has_tool_calls(assistant_message) if assistant_message else (assistant_tool_call_count > 0)
     has_content = bool(output.get("content"))
-    if not has_tools and has_content:
+    if state.is_subagent:
+        with _STATE_LOCK:
+            _TRACE_STATE.pop(task_key, None)
+    elif not has_tools and has_content:
         _finish_trace(task_key, output=output)
 
 
 def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = "",
                      session_id: str = "", tool_call_id: str = "",
-                     turn_id: str = "", api_request_id: str = "", **_: Any) -> None:
+                     turn_id: str = "", api_request_id: str = "",
+                     parent_task_id: str = "", parent_session_id: str = "",
+                     subagent_id: str = "", subagent_goal: str = "", **_: Any) -> None:
     client = _get_langfuse()
     if client is None:
         return
 
-    task_key = _trace_key(
-        task_id,
-        session_id,
+    task_key, state = _resolve_state_for_hook(
+        task_id=task_id,
+        session_id=session_id,
         turn_id=turn_id,
         api_request_id=api_request_id,
+        parent_task_id=parent_task_id,
+        parent_session_id=parent_session_id,
+        subagent_id=subagent_id,
+        subagent_goal=subagent_goal,
     )
 
     with _STATE_LOCK:
-        state = _TRACE_STATE.get(task_key)
         if state is None:
             return
         observation = _start_child_observation(
@@ -1183,7 +1300,16 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
             name=f"Tool: {tool_name}",
             as_type="tool",
             input_value=_safe_value(args),
-            metadata={"tool_name": tool_name, "tool_call_id": tool_call_id},
+            metadata={
+                "tool_name": tool_name,
+                "tool_call_id": tool_call_id,
+                **_subagent_metadata(
+                    parent_task_id=parent_task_id,
+                    parent_session_id=parent_session_id,
+                    subagent_id=subagent_id,
+                    subagent_goal=subagent_goal,
+                ),
+            },
         )
         if tool_call_id:
             state.tools[tool_call_id] = observation
@@ -1193,17 +1319,22 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
 
 def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = None,
                       task_id: str = "", session_id: str = "", tool_call_id: str = "",
-                      turn_id: str = "", api_request_id: str = "", **_: Any) -> None:
-    task_key = _trace_key(
-        task_id,
-        session_id,
+                      turn_id: str = "", api_request_id: str = "",
+                      parent_task_id: str = "", parent_session_id: str = "",
+                      subagent_id: str = "", subagent_goal: str = "", **_: Any) -> None:
+    task_key, state = _resolve_state_for_hook(
+        task_id=task_id,
+        session_id=session_id,
         turn_id=turn_id,
         api_request_id=api_request_id,
+        parent_task_id=parent_task_id,
+        parent_session_id=parent_session_id,
+        subagent_id=subagent_id,
+        subagent_goal=subagent_goal,
     )
     observation = None
 
     with _STATE_LOCK:
-        state = _TRACE_STATE.get(task_key)
         if state is None:
             return
         if tool_call_id:

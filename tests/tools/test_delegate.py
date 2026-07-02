@@ -367,6 +367,28 @@ class TestDelegateTask(unittest.TestCase):
             delegate_task(goal="Test depth", parent_agent=parent)
             self.assertEqual(mock_child._delegate_depth, 1)
 
+    def test_child_agent_gets_parent_trace_metadata(self):
+        """Child agents carry parent linkage so observability plugins can nest traces."""
+        parent = _make_mock_parent(depth=0)
+        parent.session_id = "parent-session"
+        parent._current_task_id = "parent-task"
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "done", "completed": True, "api_calls": 1
+            }
+            MockAgent.return_value = mock_child
+
+            delegate_task(goal="Trace me", parent_agent=parent)
+
+            self.assertEqual(mock_child._parent_session_id, "parent-session")
+            self.assertEqual(mock_child._parent_task_id, "parent-task")
+            self.assertTrue(mock_child._subagent_id.startswith("sa-0-"))
+            self.assertEqual(mock_child._subagent_goal, "Trace me")
+            _, run_kwargs = mock_child.run_conversation.call_args
+            self.assertEqual(run_kwargs["task_id"], mock_child._current_task_id)
+
     def test_active_children_tracking(self):
         """Verify children are registered/unregistered for interrupt propagation."""
         parent = _make_mock_parent(depth=0)

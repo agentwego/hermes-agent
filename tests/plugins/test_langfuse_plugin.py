@@ -1127,3 +1127,187 @@ class TestTraceUrlFooter:
     def test_transform_llm_output_is_inert_without_url(self):
         mod = self._make_mod()
         assert mod.on_transform_llm_output(response_text="done", session_id="missing") is None
+
+
+class TestSubagentTraceLinking:
+    def _make_mod(self):
+        sys.modules.pop("plugins.observability.langfuse", None)
+        return importlib.import_module("plugins.observability.langfuse")
+
+    def test_child_api_request_uses_active_parent_trace(self, monkeypatch):
+        mod = self._make_mod()
+        monkeypatch.setattr(mod, "propagate_attributes", None, raising=False)
+
+        observations = []
+
+        class FakeObservation:
+            def __init__(self, name, as_type, trace_id):
+                self.name = name
+                self.as_type = as_type
+                self.trace_id = trace_id
+                self.ended = False
+                self.kwargs = {}
+
+            def start_observation(self, **kwargs):
+                obs = FakeObservation(
+                    kwargs.get("name"),
+                    kwargs.get("as_type"),
+                    self.trace_id,
+                )
+                obs.kwargs = kwargs
+                observations.append(obs)
+                return obs
+
+            def set_trace_io(self, **kwargs):
+                self.trace_io = kwargs
+
+            def update(self, **kwargs):
+                self.update_kwargs = kwargs
+
+            def end(self):
+                self.ended = True
+
+        class FakeContext:
+            def __init__(self, trace_id):
+                self.span = FakeObservation("Hermes turn", "chain", trace_id)
+
+            def __enter__(self):
+                return self.span
+
+        class FakeClient:
+            def __init__(self):
+                self.trace_ids = []
+                self.flush_count = 0
+
+            def create_trace_id(self, seed=None):
+                trace_id = f"trace-{len(self.trace_ids) + 1}"
+                self.trace_ids.append((seed, trace_id))
+                return trace_id
+
+            def get_trace_url(self, trace_id=None):
+                return f"https://langfuse.example/traces/{trace_id}"
+
+            def start_as_current_observation(self, **kwargs):
+                return FakeContext(kwargs["trace_context"]["trace_id"])
+
+            def flush(self):
+                self.flush_count += 1
+
+        client = FakeClient()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="parent-task",
+            session_id="parent-session",
+            platform="mattermost",
+            model="parent-model",
+            provider="parent-provider",
+            api_mode="chat_completions",
+            api_call_count=1,
+            request_messages=[{"role": "user", "content": "delegate this"}],
+        )
+        parent_state = mod._TRACE_STATE["parent-task"]
+
+        mod.on_pre_llm_request(
+            task_id="child-task",
+            session_id="child-session",
+            parent_task_id="parent-task",
+            parent_session_id="parent-session",
+            subagent_id="sa-0-test",
+            subagent_goal="inspect files",
+            platform="mattermost",
+            model="child-model",
+            provider="child-provider",
+            api_mode="chat_completions",
+            api_call_count=1,
+            request_messages=[{"role": "user", "content": "inspect files"}],
+        )
+
+        child_state = mod._TRACE_STATE["child-task"]
+        assert child_state.trace_id == parent_state.trace_id
+        assert child_state.root_span is parent_state.root_span
+        assert child_state.parent_task_key == "parent-task"
+        assert child_state.is_subagent is True
+        assert client.trace_ids == [("parent-session::parent-task", parent_state.trace_id)]
+        assert observations[-1].name == "Subagent sa-0-test · LLM call 1"
+        assert observations[-1].kwargs["metadata"]["subagent_id"] == "sa-0-test"
+
+        mod.on_post_llm_call(
+            task_id="child-task",
+            session_id="child-session",
+            parent_task_id="parent-task",
+            parent_session_id="parent-session",
+            subagent_id="sa-0-test",
+            api_call_count=1,
+            assistant_response="child done",
+        )
+
+        assert "child-task" not in mod._TRACE_STATE
+        assert "parent-task" in mod._TRACE_STATE
+        assert not parent_state.root_span.ended
+
+    def test_child_tool_call_uses_active_parent_trace(self, monkeypatch):
+        mod = self._make_mod()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
+
+        observations = []
+
+        class FakeObservation:
+            def __init__(self, trace_id):
+                self.trace_id = trace_id
+                self.ended = False
+                self.kwargs = {}
+
+            def start_observation(self, **kwargs):
+                obs = FakeObservation(self.trace_id)
+                obs.kwargs = kwargs
+                observations.append(obs)
+                return obs
+
+            def update(self, **kwargs):
+                self.update_kwargs = kwargs
+
+            def end(self):
+                self.ended = True
+
+        parent_span = FakeObservation("trace-parent")
+        parent_state = mod.TraceState(
+            trace_id="trace-parent",
+            root_ctx=None,
+            root_span=parent_span,
+            task_id="parent-task",
+            session_id="parent-session",
+        )
+        mod._TRACE_STATE["parent-task"] = parent_state
+
+        mod.on_pre_tool_call(
+            tool_name="read_file",
+            args={"path": "README.md"},
+            task_id="child-task",
+            session_id="child-session",
+            tool_call_id="call-1",
+            parent_task_id="parent-task",
+            parent_session_id="parent-session",
+            subagent_id="sa-0-test",
+            subagent_goal="inspect files",
+        )
+
+        assert mod._TRACE_STATE["child-task"].trace_id == "trace-parent"
+        assert observations[-1].trace_id == "trace-parent"
+        assert observations[-1].kwargs["metadata"]["subagent_id"] == "sa-0-test"
+        assert observations[-1].kwargs["metadata"]["parent_task_id"] == "parent-task"
+
+        mod.on_post_tool_call(
+            tool_name="read_file",
+            args={"path": "README.md"},
+            result='{"ok": true}',
+            task_id="child-task",
+            session_id="child-session",
+            tool_call_id="call-1",
+            parent_task_id="parent-task",
+            parent_session_id="parent-session",
+            subagent_id="sa-0-test",
+        )
+
+        assert observations[-1].ended is True
+        assert "parent-task" in mod._TRACE_STATE

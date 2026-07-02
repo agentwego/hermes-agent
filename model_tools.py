@@ -916,6 +916,10 @@ def handle_function_call(
     tool_request_middleware_trace: Optional[List[Dict[str, Any]]] = None,
     enabled_toolsets: Optional[List[str]] = None,
     disabled_toolsets: Optional[List[str]] = None,
+    parent_task_id: str = "",
+    parent_session_id: str = "",
+    subagent_id: str = "",
+    subagent_goal: str = "",
 ) -> str:
     """
     Main function call dispatcher that routes calls to the tool registry.
@@ -1020,6 +1024,10 @@ def handle_function_call(
                 tool_request_middleware_trace=list(_tool_middleware_trace),
                 enabled_toolsets=enabled_toolsets,
                 disabled_toolsets=disabled_toolsets,
+                parent_task_id=parent_task_id,
+                parent_session_id=parent_session_id,
+                subagent_id=subagent_id,
+                subagent_goal=subagent_goal,
             )
 
     _tool_original_args = dict(function_args)
@@ -1069,6 +1077,10 @@ def handle_function_call(
                     turn_id=turn_id or "",
                     api_request_id=api_request_id or "",
                     middleware_trace=list(_tool_middleware_trace),
+                    parent_task_id=parent_task_id or "",
+                    parent_session_id=parent_session_id or "",
+                    subagent_id=subagent_id or "",
+                    subagent_goal=subagent_goal or "",
                 )
             except Exception as _hook_err:
                 logger.debug("pre_tool_call hook error: %s", _hook_err)
@@ -1166,6 +1178,11 @@ def handle_function_call(
                 tool_call_id=tool_call_id or "",
                 turn_id=turn_id or "",
                 api_request_id=api_request_id or "",
+                duration_ms=duration_ms,
+                parent_task_id=parent_task_id or "",
+                parent_session_id=parent_session_id or "",
+                subagent_id=subagent_id or "",
+                subagent_goal=subagent_goal or "",
             )
         finally:
             if _approval_tokens is not None and reset_current_observability_context is not None:

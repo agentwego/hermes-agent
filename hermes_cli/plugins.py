@@ -2059,6 +2059,10 @@ def get_pre_tool_call_block_message(
     turn_id: str = "",
     api_request_id: str = "",
     middleware_trace: Optional[List[Dict[str, Any]]] = None,
+    parent_task_id: str = "",
+    parent_session_id: str = "",
+    subagent_id: str = "",
+    subagent_goal: str = "",
 ) -> Optional[str]:
     """Check ``pre_tool_call`` hooks for a blocking directive.
 
@@ -2086,6 +2090,10 @@ def get_pre_tool_call_block_message(
         turn_id=turn_id,
         api_request_id=api_request_id,
         middleware_trace=list(middleware_trace or []),
+        parent_task_id=parent_task_id,
+        parent_session_id=parent_session_id,
+        subagent_id=subagent_id,
+        subagent_goal=subagent_goal,
     )
 
     for result in hook_results:

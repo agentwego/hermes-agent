@@ -146,6 +146,60 @@ def test_trace_formatter_summarizes_json_string_results_by_default():
     assert "```" not in rendered
 
 
+def test_final_render_does_not_append_turn_summary():
+    trace = GatewayToolTraceFormatter(platform="mattermost", max_arg_chars=400)
+
+    trace.tool_started(
+        call_id="call-terminal",
+        tool_name="terminal",
+        args={"command": "python -m pytest tests/gateway/test_tool_trace_format.py -q"},
+    )
+    trace.tool_completed(
+        call_id="call-terminal",
+        duration=0.2,
+        is_error=False,
+        result={"output": "passed", "exit_code": 0},
+    )
+
+    trace.tool_started(
+        call_id="call-write",
+        tool_name="write_file",
+        args={"path": "/repo/gateway/tool_trace.py", "content": "new content"},
+    )
+    trace.tool_completed(
+        call_id="call-write",
+        duration=0.3,
+        is_error=False,
+        result={"success": True, "path": "/repo/gateway/tool_trace.py", "lines_added": 12, "lines_removed": 3},
+    )
+
+    trace.tool_started(
+        call_id="call-patch",
+        tool_name="patch",
+        args={"path": "/repo/tests/gateway/test_tool_trace_format.py", "old_string": "old", "new_string": "new"},
+    )
+    trace.tool_completed(
+        call_id="call-patch",
+        duration=0.4,
+        is_error=False,
+        result={
+            "success": True,
+            "files_modified": ["/repo/tests/gateway/test_tool_trace_format.py"],
+            "diff": "--- a/tests/gateway/test_tool_trace_format.py\n+++ b/tests/gateway/test_tool_trace_format.py\n@@\n-old\n+new\n",
+        },
+    )
+
+    rendered = trace.render(final=True)
+
+    assert "📋 **Turn summary**" not in rendered
+    assert "Modified files:" not in rendered
+    assert "Terminal commands:" not in rendered
+    assert "File operations:" not in rendered
+    assert "python -m pytest tests/gateway/test_tool_trace_format.py -q" in rendered
+    assert "write_file" in rendered
+    assert "patch" in rendered
+
+
 def test_duration_format_uses_ms_for_fast_tools_and_minutes_for_long_tools():
     assert format_tool_trace_duration(0.042) == "42ms"
     assert format_tool_trace_duration(9.876) == "9.88s"

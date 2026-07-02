@@ -810,6 +810,121 @@ class TraceProgressAgent:
         }
 
 
+class TraceTurnSummaryAgent:
+    """Agent that emits terminal and file-operation events for final summary."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        cb = self.tool_progress_callback
+        assert cb is not None
+        cb(
+            "tool.started",
+            "terminal",
+            "python -m pytest tests/gateway/test_tool_trace_format.py -q",
+            {"command": "python -m pytest tests/gateway/test_tool_trace_format.py -q"},
+            call_id="term-1",
+        )
+        cb(
+            "tool.completed",
+            "terminal",
+            None,
+            {},
+            call_id="term-1",
+            duration=2.5,
+            is_error=False,
+            result={"output": "3 passed", "exit_code": 0},
+        )
+        cb(
+            "tool.started",
+            "write_file",
+            "/repo/gateway/tool_trace.py",
+            {"path": "/repo/gateway/tool_trace.py", "content": "new content"},
+            call_id="write-1",
+        )
+        cb(
+            "tool.completed",
+            "write_file",
+            None,
+            {},
+            call_id="write-1",
+            duration=0.1,
+            is_error=False,
+            result={"success": True, "path": "/repo/gateway/tool_trace.py", "lines_added": 12, "lines_removed": 3},
+        )
+        cb(
+            "tool.started",
+            "patch",
+            "/repo/tests/gateway/test_tool_trace_format.py",
+            {"path": "/repo/tests/gateway/test_tool_trace_format.py", "old_string": "old", "new_string": "new"},
+            call_id="patch-1",
+        )
+        cb(
+            "tool.completed",
+            "patch",
+            None,
+            {},
+            call_id="patch-1",
+            duration=0.2,
+            is_error=False,
+            result={
+                "success": True,
+                "files_modified": ["/repo/tests/gateway/test_tool_trace_format.py"],
+                "diff": "--- a/tests/gateway/test_tool_trace_format.py\n+++ b/tests/gateway/test_tool_trace_format.py\n@@\n-old\n+new\n",
+            },
+        )
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
+class TraceToolThenStreamedAssistantAgent:
+    """Agent that emits a tool trace, then visible assistant text below it."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.stream_delta_callback = kwargs.get("stream_delta_callback")
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        cb = self.tool_progress_callback
+        assert cb is not None
+        cb(
+            "tool.started",
+            "terminal",
+            "python -m pytest tests/gateway/test_tool_trace_format.py -q",
+            {"command": "python -m pytest tests/gateway/test_tool_trace_format.py -q"},
+            call_id="term-1",
+        )
+        time.sleep(0.35)
+        cb(
+            "tool.completed",
+            "terminal",
+            None,
+            {},
+            call_id="term-1",
+            duration=1.0,
+            is_error=False,
+            result={"output": "3 passed", "exit_code": 0},
+        )
+        time.sleep(0.35)
+        assert self.stream_delta_callback is not None
+        assert self.interim_assistant_callback is not None
+        self.stream_delta_callback("Now I can explain the result.")
+        self.interim_assistant_callback("", already_streamed=True)
+        time.sleep(0.35)
+        return {
+            "final_response": "Now I can explain the result.",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 async def _run_with_agent(
     monkeypatch,
     tmp_path,
@@ -1601,10 +1716,11 @@ async def test_trace_mode_coalesces_reasoning_output_tool_and_result(monkeypatch
     assert "I'll inspect the deployment first." in latest_trace
     assert "1. 🖥️ `terminal` — ✅ 1.23s" in latest_trace
     assert "kubectl get pods -n devbox" in latest_trace
-    assert "```bash" not in latest_trace
     assert "```json" not in latest_trace
     assert '"timeout": 60' not in latest_trace
     assert "pod/hermes-code-devbox 2/2 Running" in latest_trace
+    assert "📋 **Turn summary**" not in latest_trace
+    assert "Terminal commands:" not in latest_trace
     assert not any(
         call["content"] == "I'll inspect the deployment first."
         for call in adapter.sent
@@ -1645,6 +1761,83 @@ async def test_trace_mode_hides_reasoning_when_platform_override_disables_it(mon
     assert "💭 **Model thinking**" not in latest_trace
     assert "Need live state before patching." not in latest_trace
     assert "1. 🖥️ `terminal` — ✅ 1.23s" in latest_trace
+
+
+@pytest.mark.asyncio
+async def test_trace_mode_final_render_does_not_append_turn_summary(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        TraceTurnSummaryAgent,
+        session_id="sess-trace-turn-summary",
+        config_data={
+            "display": {
+                "tool_progress": "trace",
+                "tool_trace_detail": "summary",
+                "show_reasoning": False,
+                "interim_assistant_messages": False,
+            }
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "done"
+    trace_bubbles = [
+        call["content"]
+        for call in adapter.sent + adapter.edits
+        if "🛠️ **Tool trace**" in call["content"]
+    ]
+    assert trace_bubbles, "expected trace progress bubble to be sent or edited"
+    latest_trace = trace_bubbles[-1]
+
+    assert "📋 **Turn summary**" not in latest_trace
+    assert "Modified files:" not in latest_trace
+    assert "Terminal commands:" not in latest_trace
+    assert "File operations:" not in latest_trace
+    assert "python -m pytest tests/gateway/test_tool_trace_format.py -q" in latest_trace
+    assert "write_file" in latest_trace
+    assert "patch" in latest_trace
+
+
+@pytest.mark.asyncio
+async def test_trace_mode_does_not_replay_tool_trace_after_streamed_assistant_text(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        TraceToolThenStreamedAssistantAgent,
+        session_id="sess-trace-no-replay-after-content",
+        config_data={
+            "streaming": {
+                "enabled": True,
+                "edit_interval": 0.01,
+                "buffer_threshold": 1,
+            },
+            "display": {
+                "tool_progress": "trace",
+                "tool_trace_detail": "summary",
+                "show_reasoning": False,
+                "interim_assistant_messages": True,
+            },
+        },
+        platform=Platform.MATTERMOST,
+        chat_id="mattermost-dm",
+        chat_type="dm",
+        thread_id="",
+    )
+
+    assert result["final_response"] == "Now I can explain the result."
+    trace_sends = [
+        call for call in adapter.sent
+        if call["content"].startswith("🛠️ **Tool trace**")
+    ]
+    assert len(trace_sends) == 1
+    assert any(
+        call["content"] == "Now I can explain the result."
+        for call in adapter.sent + adapter.edits
+    )
 
 
 @pytest.mark.asyncio

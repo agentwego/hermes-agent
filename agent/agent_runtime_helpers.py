@@ -2038,6 +2038,10 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 turn_id=getattr(agent, "_current_turn_id", "") or "",
                 api_request_id=getattr(agent, "_current_api_request_id", "") or "",
                 middleware_trace=list(_tool_middleware_trace),
+                parent_task_id=getattr(agent, "_parent_task_id", "") or "",
+                parent_session_id=getattr(agent, "_parent_session_id", "") or "",
+                subagent_id=getattr(agent, "_subagent_id", "") or "",
+                subagent_goal=getattr(agent, "_subagent_goal", "") or "",
             )
         except Exception:
             pass
@@ -2185,6 +2189,10 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 tool_request_middleware_trace=list(_tool_middleware_trace),
+                parent_task_id=getattr(agent, "_parent_task_id", "") or "",
+                parent_session_id=getattr(agent, "_parent_session_id", "") or "",
+                subagent_id=getattr(agent, "_subagent_id", "") or "",
+                subagent_goal=getattr(agent, "_subagent_goal", "") or "",
             )
 
     from hermes_cli.middleware import run_tool_execution_middleware
@@ -2199,6 +2207,10 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
         tool_call_id=tool_call_id or "",
         turn_id=getattr(agent, "_current_turn_id", "") or "",
         api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+        parent_task_id=getattr(agent, "_parent_task_id", "") or "",
+        parent_session_id=getattr(agent, "_parent_session_id", "") or "",
+        subagent_id=getattr(agent, "_subagent_id", "") or "",
+        subagent_goal=getattr(agent, "_subagent_goal", "") or "",
     )
 
 

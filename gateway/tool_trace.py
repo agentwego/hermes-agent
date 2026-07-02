@@ -201,6 +201,7 @@ class GatewayToolTraceFormatter:
         if result_block is not None:
             entry.result_language, entry.result_preview = result_block
 
+
     def _resolve_entry(self, *, call_id: str | None, tool_name: str | None) -> ToolTraceEntry | None:
         if call_id and str(call_id) in self._by_id:
             return self._by_id[str(call_id)]
@@ -212,7 +213,7 @@ class GatewayToolTraceFormatter:
                 return entry
         return None
 
-    def render(self) -> str:
+    def render(self, *, final: bool = False) -> str:
         parts: list[str] = ["🛠️ **Tool trace**"]
         if self._trace_url:
             parts.append(f"🔎 Trace: {self._trace_url}")
