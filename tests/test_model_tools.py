@@ -65,6 +65,10 @@ class TestHandleFunctionCall:
                 turn_id="",
                 api_request_id="",
                 middleware_trace=[],
+                parent_task_id="",
+                parent_session_id="",
+                subagent_id="",
+                subagent_goal="",
             ),
             call(
                 "post_tool_call",
@@ -126,6 +130,25 @@ class TestHandleFunctionCall:
         assert post_duration == transform_duration
         # pre_tool_call does NOT get duration_ms (nothing has run yet).
         assert "duration_ms" not in kwargs_by_hook["pre_tool_call"]
+
+    def test_tool_execution_middleware_receives_initialized_duration_ms(self):
+        """Regression: middleware invocation must not reference duration_ms
+        before the actual tool dispatch duration has been measured.
+        """
+        seen = {}
+
+        def fake_middleware(tool_name, args, dispatch, **kwargs):
+            seen["duration_ms"] = kwargs["duration_ms"]
+            return dispatch(args)
+
+        with (
+            patch("model_tools.registry.dispatch", return_value='{"ok":true}'),
+            patch("hermes_cli.middleware.run_tool_execution_middleware", side_effect=fake_middleware),
+        ):
+            result = handle_function_call("web_search", {"q": "test"}, task_id="t1")
+
+        assert result == '{"ok":true}'
+        assert seen["duration_ms"] == 0
 
     def test_no_listener_skips_post_and_transform_emit(self):
         """When no plugin is registered for post_tool_call /

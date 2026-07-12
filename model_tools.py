@@ -1134,6 +1134,7 @@ def handle_function_call(
         # to wrap every tool manually.  We use monotonic() so the value is
         # unaffected by wall-clock adjustments during the call.
         _dispatch_start = time.monotonic()
+        duration_ms = 0
         _approval_tokens = None
         try:
             from tools.approval import (
