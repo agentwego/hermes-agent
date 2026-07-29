@@ -807,6 +807,60 @@ class MattermostAdapter(BasePlatformAdapter):
         if post.get("user_id") == self._bot_user_id:
             return
 
+        sender_id = post.get("user_id", "")
+        message_text = post.get("message", "")
+
+        # Mattermost installations sometimes run agent accounts as regular
+        # system users rather than native bot accounts.  Those posts do not
+        # carry props.from_bot, so operators can identify peer agents by user
+        # ID.  Keep peer traffic opt-in and mention-gated by default to prevent
+        # two ambient-response gateways from recursively answering each other.
+        peer_bot_users_raw = (
+            self.config.extra.get("peer_bot_users")
+            if self.config.extra
+            else None
+        )
+        if peer_bot_users_raw is None:
+            peer_bot_users_raw = os.getenv("MATTERMOST_PEER_BOT_USERS", "")
+        if isinstance(peer_bot_users_raw, list):
+            peer_bot_users = {
+                str(user_id).strip()
+                for user_id in peer_bot_users_raw
+                if str(user_id).strip()
+            }
+        else:
+            peer_bot_users = {
+                user_id.strip()
+                for user_id in str(peer_bot_users_raw).split(",")
+                if user_id.strip()
+            }
+        is_peer_bot = sender_id in peer_bot_users or str(
+            (post.get("props") or {}).get("from_bot", "")
+        ).lower() == "true"
+
+        mention_patterns = [
+            f"@{self._bot_username}",
+            f"@{self._bot_user_id}",
+        ]
+        has_mention = any(
+            pattern.lower() in message_text.lower()
+            for pattern in mention_patterns
+        )
+
+        if is_peer_bot:
+            allow_bots = (
+                self.config.extra.get("allow_bots", "")
+                if self.config.extra
+                else ""
+            )
+            if not allow_bots:
+                allow_bots = os.getenv("MATTERMOST_ALLOW_BOTS", "none")
+            allow_bots = str(allow_bots).lower().strip()
+            if allow_bots not in {"mentions", "all"}:
+                return
+            if allow_bots == "mentions" and not has_mention:
+                return
+
         # Ignore system posts.
         if post.get("type"):
             return
@@ -823,7 +877,6 @@ class MattermostAdapter(BasePlatformAdapter):
         chat_type = _CHANNEL_TYPE_MAP.get(channel_type_raw, "channel")
 
         # For DMs, user_id is sufficient.  For channels, check for @mention.
-        message_text = post.get("message", "")
 
         # Mention-gating for non-DM channels.
         # Config (config.yaml `mattermost.*` with env-var fallback):
@@ -858,15 +911,6 @@ class MattermostAdapter(BasePlatformAdapter):
             free_channels = {ch.strip() for ch in free_channels_raw.split(",") if ch.strip()}
             is_free_channel = channel_id in free_channels
 
-            mention_patterns = [
-                f"@{self._bot_username}",
-                f"@{self._bot_user_id}",
-            ]
-            has_mention = any(
-                pattern.lower() in message_text.lower()
-                for pattern in mention_patterns
-            )
-
             if require_mention and not is_free_channel and not has_mention:
                 logger.debug(
                     "Mattermost: skipping non-DM message without @mention (channel=%s)",
@@ -882,7 +926,6 @@ class MattermostAdapter(BasePlatformAdapter):
                     ).strip()
 
         # Resolve sender info.
-        sender_id = post.get("user_id", "")
         sender_name = data.get("sender_name", "").lstrip("@") or sender_id
 
         # Thread support: if the post is in a thread, use root_id. In
@@ -957,6 +1000,7 @@ class MattermostAdapter(BasePlatformAdapter):
             user_name=sender_name,
             thread_id=thread_id,
             message_id=post_id,
+            is_bot=is_peer_bot,
         )
 
         # Per-channel ephemeral prompt

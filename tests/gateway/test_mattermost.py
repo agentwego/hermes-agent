@@ -552,6 +552,69 @@ class TestMattermostWebSocketParsing:
         assert not self.adapter.handle_message.called
 
     @pytest.mark.asyncio
+    async def test_peer_bot_requires_mention_even_in_free_response_channel(self):
+        """Configured peer bots must not trigger ambient bot-to-bot replies."""
+        post_data = {
+            "id": "post_peer_bot",
+            "user_id": "peer_bot_user_id",
+            "channel_id": "chan_456",
+            "message": "No named sessions found.",
+        }
+        event = {
+            "event": "posted",
+            "data": {
+                "post": json.dumps(post_data),
+                "channel_type": "O",
+                "sender_name": "@peer-bot",
+            },
+        }
+
+        with patch.dict(
+            os.environ,
+            {
+                "MATTERMOST_PEER_BOT_USERS": "peer_bot_user_id",
+                "MATTERMOST_ALLOW_BOTS": "mentions",
+                "MATTERMOST_REQUIRE_MENTION": "false",
+            },
+        ):
+            await self.adapter._handle_ws_event(event)
+
+        assert not self.adapter.handle_message.called
+
+    @pytest.mark.asyncio
+    async def test_peer_bot_with_mention_is_marked_as_bot_and_forwarded(self):
+        """Explicitly mentioned peer bots remain available for agent handoffs."""
+        post_data = {
+            "id": "post_peer_bot_mention",
+            "user_id": "peer_bot_user_id",
+            "channel_id": "chan_456",
+            "message": "@hermes-bot hand this task over",
+        }
+        event = {
+            "event": "posted",
+            "data": {
+                "post": json.dumps(post_data),
+                "channel_type": "O",
+                "sender_name": "@peer-bot",
+            },
+        }
+
+        with patch.dict(
+            os.environ,
+            {
+                "MATTERMOST_PEER_BOT_USERS": "peer_bot_user_id",
+                "MATTERMOST_ALLOW_BOTS": "mentions",
+                "MATTERMOST_REQUIRE_MENTION": "false",
+            },
+        ):
+            await self.adapter._handle_ws_event(event)
+
+        self.adapter.handle_message.assert_awaited_once()
+        msg_event = self.adapter.handle_message.call_args[0][0]
+        assert msg_event.text == "hand this task over"
+        assert msg_event.source.is_bot is True
+
+    @pytest.mark.asyncio
     async def test_ignore_non_posted_events(self):
         """Non-'posted' events should be ignored."""
         event = {
