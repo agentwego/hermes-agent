@@ -325,6 +325,20 @@ mattermost:
 
 Keys are Mattermost channel IDs (find them in the channel URL or via the API). All messages in the matching channel get the prompt injected as an ephemeral system instruction.
 
+## Per-Channel Models
+
+Set a persistent default model and provider for a channel while keeping the global default everywhere else:
+
+```yaml
+mattermost:
+  channel_models:
+    "channel_id_abc123":
+      model: gemini-3.7-flash-tiered
+      provider: anti2api
+```
+
+The provider may be any configured built-in or custom provider name. A session-scoped `/model` command takes precedence until that gateway session ends; afterward, the channel default applies again.
+
 ## Security
 
 :::warning

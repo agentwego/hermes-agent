@@ -1757,6 +1757,7 @@ DEFAULT_CONFIG = {
         "free_response_channels": "",  # Comma-separated channel IDs where bot responds without mention
         "allowed_channels": "",        # If set, bot ONLY responds in these channel IDs (whitelist)
         "channel_prompts": {},         # Per-channel ephemeral system prompts
+        "channel_models": {},          # Per-channel default model/provider overrides
     },
 
     # Matrix platform settings (gateway mode)

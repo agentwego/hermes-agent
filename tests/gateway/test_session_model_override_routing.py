@@ -126,6 +126,93 @@ def test_run_agent_prefers_session_override_over_global_runtime(monkeypatch):
     assert _CapturingAgent.last_init["reasoning_config"] == {"enabled": True, "effort": "high"}
 
 
+def test_mattermost_channel_model_resolves_configured_provider(monkeypatch):
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", _explode_runtime_resolution)
+
+    def fake_resolve_runtime_provider(
+        *, requested=None, explicit_base_url=None, explicit_api_key=None, target_model=None
+    ):
+        assert requested == "anti2api"
+        assert target_model == "gemini-3.7-flash-tiered"
+        return {
+            "api_key": "anti-key",
+            "base_url": "https://anti.example/v1",
+            "provider": "custom",
+            "api_mode": "chat_completions",
+        }
+
+    import hermes_cli.runtime_provider as runtime_provider
+
+    monkeypatch.setattr(runtime_provider, "resolve_runtime_provider", fake_resolve_runtime_provider)
+
+    runner = _make_runner()
+    source = SessionSource(
+        platform=Platform.MATTERMOST,
+        chat_id="channel-123",
+        chat_type="channel",
+        user_id="user-1",
+    )
+    model, runtime_kwargs = runner._resolve_session_agent_runtime(
+        source=source,
+        user_config={
+            "model": {"default": "google/gemini-3.7-flash"},
+            "mattermost": {
+                "channel_models": {
+                    "channel-123": {
+                        "model": "gemini-3.7-flash-tiered",
+                        "provider": "anti2api",
+                    }
+                }
+            },
+        },
+    )
+
+    assert model == "gemini-3.7-flash-tiered"
+    assert runtime_kwargs == {
+        "api_key": "anti-key",
+        "base_url": "https://anti.example/v1",
+        "provider": "custom",
+        "api_mode": "chat_completions",
+        "command": None,
+        "args": [],
+        "credential_pool": None,
+    }
+
+
+def test_session_model_override_wins_over_mattermost_channel_model(monkeypatch):
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", _explode_runtime_resolution)
+
+    runner = _make_runner()
+    source = SessionSource(
+        platform=Platform.MATTERMOST,
+        chat_id="channel-123",
+        chat_type="channel",
+        user_id="user-1",
+    )
+    session_key = runner._session_key_for_source(source)
+    runner._session_model_overrides[session_key] = _codex_override()
+
+    model, runtime_kwargs = runner._resolve_session_agent_runtime(
+        source=source,
+        session_key=session_key,
+        user_config={
+            "model": {"default": "google/gemini-3.7-flash"},
+            "mattermost": {
+                "channel_models": {
+                    "channel-123": {
+                        "model": "gemini-3.7-flash-tiered",
+                        "provider": "anti2api",
+                    }
+                }
+            },
+        },
+    )
+
+    assert model == "gpt-5.4"
+    assert runtime_kwargs["provider"] == "openai-codex"
+    assert runtime_kwargs["api_key"] == "***"
+
+
 @pytest.mark.asyncio
 async def test_background_task_prefers_session_override_over_global_runtime(monkeypatch):
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
@@ -260,4 +347,3 @@ fallback_providers:
     assert runtime_kwargs["api_key"] == "env-secret"
     assert runtime_kwargs["base_url"] == "https://fallback.example/v1"
     assert runtime_kwargs["model"] == "fallback-model"
-

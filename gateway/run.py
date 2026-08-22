@@ -2565,11 +2565,12 @@ class GatewayRunner:
         session_key: Optional[str] = None,
         user_config: Optional[dict] = None,
     ) -> tuple[str, dict]:
-        """Resolve model/runtime for a session, honoring session-scoped /model overrides.
+        """Resolve model/runtime for a session and channel defaults.
 
         If the session override already contains a complete provider bundle
         (provider/api_key/base_url/api_mode), prefer it directly instead of
-        resolving fresh global runtime state first.
+        resolving fresh global runtime state first. Session-scoped ``/model``
+        overrides take precedence over configured per-channel defaults.
         """
         resolved_session_key = session_key
         if not resolved_session_key and source is not None:
@@ -2608,7 +2609,40 @@ class GatewayRunner:
                 list(self._session_model_overrides.keys())[:5] if self._session_model_overrides else "[]",
             )
 
-        runtime_kwargs = _resolve_runtime_agent_kwargs()
+        channel_model = None
+        channel_provider = None
+        if not override and source is not None and isinstance(user_config, dict):
+            platform_config = user_config.get(source.platform.value)
+            if isinstance(platform_config, dict):
+                channel_models = platform_config.get("channel_models")
+                if isinstance(channel_models, dict):
+                    channel_config = channel_models.get(str(source.chat_id))
+                    if isinstance(channel_config, dict):
+                        configured_model = channel_config.get("model")
+                        configured_provider = channel_config.get("provider")
+                        if isinstance(configured_model, str) and configured_model.strip():
+                            channel_model = configured_model.strip()
+                        if isinstance(configured_provider, str) and configured_provider.strip():
+                            channel_provider = configured_provider.strip()
+
+        if channel_provider:
+            from hermes_cli.runtime_provider import resolve_runtime_provider
+
+            channel_runtime = resolve_runtime_provider(
+                requested=channel_provider,
+                target_model=channel_model,
+            )
+            runtime_kwargs = {
+                "api_key": channel_runtime.get("api_key"),
+                "base_url": channel_runtime.get("base_url"),
+                "provider": channel_runtime.get("provider"),
+                "api_mode": channel_runtime.get("api_mode"),
+                "command": channel_runtime.get("command"),
+                "args": list(channel_runtime.get("args") or []),
+                "credential_pool": channel_runtime.get("credential_pool"),
+            }
+        else:
+            runtime_kwargs = _resolve_runtime_agent_kwargs()
         runtime_model = runtime_kwargs.pop("model", None)
         if runtime_model:
             logger.info(
@@ -2617,6 +2651,15 @@ class GatewayRunner:
                 runtime_model,
             )
             model = runtime_model
+        if channel_model:
+            logger.info(
+                "Using configured channel model: platform=%s channel=%s model=%s provider=%s",
+                source.platform.value,
+                source.chat_id,
+                channel_model,
+                channel_provider or runtime_kwargs.get("provider"),
+            )
+            model = channel_model
         if override and resolved_session_key:
             model, runtime_kwargs = self._apply_session_model_override(
                 resolved_session_key, model, runtime_kwargs
